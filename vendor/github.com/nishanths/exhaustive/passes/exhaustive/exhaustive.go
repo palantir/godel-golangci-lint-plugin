@@ -16,19 +16,11 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 )
 
-// controls whether reported diagnostics use short messages
+// Controls whether reported diagnostics use short messages
 // to simplify regexp matching in tests;
 // must be set in tests only.
 var testingDiagnosticShort = false
 
-// Analyzer implements the exhaustive static analysis.
-//
-// The set of analyzers specified in the Requires field may not
-// all be actually required.
-// The set of analyzers that are actually required depends on the
-// runtime value of the -check flag.
-// Programs that want to be efficient should edit the Requires
-// field before the analysis begins. See also: func [Requires].
 var Analyzer = &analysis.Analyzer{
 	Name: "exhaustive",
 	Doc:  "check that expression switches and type switches are exhaustive",
@@ -40,53 +32,21 @@ var Analyzer = &analysis.Analyzer{
 	},
 }
 
-// Requires returns the set of analyzers required by [Analyzer]
-// for a given value of the -check flag.
-// The result is a subset of Analyzer.Requires.
-func Requires(check string) ([]*analysis.Analyzer, error) {
-	require := map[*analysis.Analyzer]bool{
-		inspect.Analyzer:    true,
-		enumerated.Analyzer: false,
-		finder.Analyzer:     false,
-	}
-
-	elems, err := parseSyntaxElements(check)
-	if err != nil {
-		return nil, fmt.Errorf("invalid value for -check: %s", err)
-	}
-	for _, elem := range elems {
-		switch elem {
-		case exprswitch, mapliteral:
-			require[enumerated.Analyzer] = true
-		case typeswitch:
-			require[finder.Analyzer] = true
-		}
-	}
-
-	var res []*analysis.Analyzer // order should not matter
-	for k, v := range require {
-		if v {
-			res = append(res, k)
-		}
-	}
-	return res, nil
-}
-
 func init() {
 	Analyzer.Flags.BoolVar(&fRequireNilCase, "casenil", fRequireNilCase, "type switches must include a nil case to be exhaustive")
-	Analyzer.Flags.StringVar(&fCheck, "check", fCheck, "comma-separated list of elements to analyze; available values: switch, typeswitch, mapliteral")
+	Analyzer.Flags.Var(&fCheck, "check", "comma-separated list of elements to analyze; available values: switch, typeswitch, mapliteral")
 	Analyzer.Flags.Var(&fExcludeConst, "constignore", "constant names matched by `regexp` do not have to be listed in the cases of an expression switch")
 	Analyzer.Flags.BoolVar(&fDefaultEx, "d", fDefaultEx, "default case in a switch statement satisifies all missing cases")
 	Analyzer.Flags.BoolVar(&fRequireDefaultCase, "defrequire", fRequireDefaultCase, "check that analyzed expression switches always include a default case")
 	Analyzer.Flags.BoolVar(&fCheckEnforceOnly, "e", fCheckEnforceOnly, "analyze a switch statement only if it has an '//exhaustive:enforce' comment directive")
-	Analyzer.Flags.BoolVar(&fCheckGenerated, "g", fCheckGenerated, "additionally analyze generated files")
+	Analyzer.Flags.BoolVar(&fCheckGenerated, "g", fCheckGenerated, "analyze switch statements in generated files")
 	Analyzer.Flags.Var(&fExcludeType, "typeignore", "do not analyze a switch statement if the switch expression type name is matched by `regexp`")
 	Analyzer.Flags.Var(&fIncludeType, "typeonly", "analyze a switch statement only if the switch expression type name is matched by `regexp`")
 }
 
 var (
 	fRequireNilCase     = false
-	fCheck              = string(exprswitch)
+	fCheck              = fromElements(exprswitch)
 	fExcludeConst       = repeatFlag[*regexp.Regexp]{set: regexp.Compile}
 	fDefaultEx          = false
 	fRequireDefaultCase = false
@@ -98,7 +58,7 @@ var (
 
 func resetFlags() {
 	fRequireNilCase = false
-	fCheck = string(exprswitch)
+	fCheck = fromElements(exprswitch)
 	fExcludeConst = repeatFlag[*regexp.Regexp]{set: regexp.Compile}
 	fDefaultEx = false
 	fRequireDefaultCase = false
@@ -135,6 +95,39 @@ func (r *repeatFlag[T]) Set(arg string) error {
 	return nil
 }
 
+type syntaxElementsFlag struct {
+	raw      string
+	elements []syntaxElement
+}
+
+func fromElements(elements ...syntaxElement) syntaxElementsFlag {
+	var s []string
+	for _, e := range elements {
+		s = append(s, string(e))
+	}
+	return syntaxElementsFlag{
+		raw:      strings.Join(s, ","),
+		elements: elements,
+	}
+}
+
+func (f *syntaxElementsFlag) String() string {
+	if f == nil {
+		return ""
+	}
+	return f.raw
+}
+
+func (f *syntaxElementsFlag) Set(arg string) error {
+	res, err := parseSyntaxElements(arg)
+	if err != nil {
+		return err
+	}
+	f.raw = arg
+	f.elements = res
+	return nil
+}
+
 type syntaxElement string
 
 const (
@@ -144,15 +137,15 @@ const (
 )
 
 func parseSyntaxElements(arg string) ([]syntaxElement, error) {
-	if len(arg) == 0 {
+	if arg == "" {
 		return nil, errors.New("empty string")
 	}
 	var ret []syntaxElement
 	for _, v := range strings.Split(arg, ",") {
-		switch v := syntaxElement(v); v {
+		switch e := syntaxElement(v); e {
 		case exprswitch, mapliteral, typeswitch:
-			if !slices.Contains(ret, v) {
-				ret = append(ret, v)
+			if !slices.Contains(ret, e) {
+				ret = append(ret, e)
 			}
 		default:
 			return nil, fmt.Errorf("unknown element %q", v)
@@ -173,11 +166,6 @@ type options struct {
 }
 
 func run(pass *analysis.Pass) (any, error) {
-	elems, err := parseSyntaxElements(fCheck)
-	if err != nil {
-		return nil, fmt.Errorf("invalid value for -check: %s", err)
-	}
-
 	opts := &options{
 		defaultCaseExhaustive: fDefaultEx,
 		requireDefaultCase:    fRequireDefaultCase,
@@ -190,7 +178,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 
 	var nodes []ast.Node
-	for _, elem := range elems {
+	for _, elem := range fCheck.elements {
 		switch elem {
 		case exprswitch:
 			nodes = append(nodes, (*ast.SwitchStmt)(nil))
@@ -209,7 +197,6 @@ func run(pass *analysis.Pass) (any, error) {
 		if !opts.checkGenerated && ast.IsGenerated(file) {
 			return false
 		}
-
 		c.Inspect(nodes, func(c inspector.Cursor) (descend bool) {
 			switch n := c.Node().(type) {
 			case *ast.SwitchStmt:
@@ -226,7 +213,6 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 			return true
 		})
-
 		return true
 	})
 
