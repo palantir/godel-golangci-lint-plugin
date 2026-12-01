@@ -138,7 +138,7 @@ github.com/bombsimon/wsl/v5
 # github.com/breml/bidichk v0.3.4
 ## explicit; go 1.26.0
 github.com/breml/bidichk/pkg/bidichk
-# github.com/breml/errchkjson v0.4.2
+# github.com/breml/errchkjson v0.5.0
 ## explicit; go 1.26.0
 github.com/breml/errchkjson
 # github.com/butuzov/ireturn v0.4.1
