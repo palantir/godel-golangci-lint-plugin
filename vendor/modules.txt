@@ -899,8 +899,8 @@ github.com/sonatard/noctx
 # github.com/sourcegraph/go-diff v0.11.0
 ## explicit; go 1.20
 github.com/sourcegraph/go-diff/diff
-# github.com/spf13/afero v1.15.0
-## explicit; go 1.23.0
+# github.com/spf13/afero v1.16.0
+## explicit; go 1.26.0
 github.com/spf13/afero
 github.com/spf13/afero/internal/common
 github.com/spf13/afero/mem
