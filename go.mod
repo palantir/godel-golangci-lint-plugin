@@ -157,7 +157,7 @@ require (
 	github.com/nishanths/predeclared v0.4.0 // indirect
 	github.com/nmiyake/pkg/errorstringer v1.1.0 // indirect
 	github.com/nunnatsa/ginkgolinter v0.24.0 // indirect
-	github.com/palantir/pkg v1.3.0 // indirect
+	github.com/palantir/pkg v1.4.0 // indirect
 	github.com/palantir/pkg/gotoolchain v0.1.0 // indirect
 	github.com/palantir/pkg/specdir v1.4.0 // indirect
 	github.com/palantir/witchcraft-go-error v1.52.0 // indirect
