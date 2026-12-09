@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/goccy/go-yaml v1.19.2
-	github.com/palantir/godel/v2 v2.209.0
+	github.com/palantir/godel/v2 v2.210.0
 	github.com/palantir/pkg/cobracli v1.4.0
 	github.com/palantir/pkg/matcher v1.3.0
 	github.com/palantir/pkg/yamlpatch v1.5.0
