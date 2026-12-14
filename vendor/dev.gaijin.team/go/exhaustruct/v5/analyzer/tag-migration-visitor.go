@@ -13,23 +13,23 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 
 	"dev.gaijin.team/go/exhaustruct/v5/internal/astutil"
-	"dev.gaijin.team/go/exhaustruct/v5/internal/structure"
+	"dev.gaijin.team/go/exhaustruct/v5/internal/directive"
 )
 
 // tagMigrationVisitor scans struct definitions for deprecated exhaustruct tags
 // and emits migration diagnostics with suggested fixes.
 type tagMigrationVisitor struct {
-	pass      *analysis.Pass
-	processor *structure.Processor
+	pass       *analysis.Pass
+	directives *directive.Index
 	// sources caches the file bytes placement is read from.
 	sources map[string][]byte
 }
 
-func newTagMigrationVisitor(pass *analysis.Pass, processor *structure.Processor) *tagMigrationVisitor {
+func newTagMigrationVisitor(pass *analysis.Pass, directives *directive.Index) *tagMigrationVisitor {
 	return &tagMigrationVisitor{
-		pass:      pass,
-		processor: processor,
-		sources:   map[string][]byte{},
+		pass:       pass,
+		directives: directives,
+		sources:    map[string][]byte{},
 	}
 }
 
@@ -142,8 +142,8 @@ func buildTagFix(field *ast.Field, placement tagPlacement, tagValue string) anal
 		// A directive that already answers this name's optionality is the
 		// author's own answer, and a newer one than the tag: the tag reached v5
 		// inert, so removing it leaves that answer standing. Migrating on top of
-		// it would contradict it, or repeat it into a group the scanner then
-		// refuses to read.
+		// it would contradict it, or repeat it into a group the directive index
+		// then refuses to read.
 		if a.optionalityDecided {
 			continue
 		}
@@ -255,15 +255,15 @@ func (v *tagMigrationVisitor) nameAnchors(before token.Pos, field *ast.Field) []
 
 // anchorAt reads the anchor for the name at pos, which prev is the code before.
 //
-// The scanner resolves a directive to the line it targets, which is the answer
-// the checker itself acts on. Asking it, rather than the comments around the
-// name, keeps the two from disagreeing about whose directive a comment is. Only
-// optional and enforce answer optionality; an ignore reaching the line belongs
-// to the statement or the type around it, and field metadata reads neither of
-// those from it.
+// The directive index resolves a directive to the line it targets, which is
+// the answer the checker itself acts on. Asking it, rather than the comments
+// around the name, keeps the two from disagreeing about whose directive a
+// comment is. Only optional and enforce answer optionality; an ignore reaching
+// the line belongs to the statement or the type around it, and field metadata
+// reads neither of those from it.
 func (v *tagMigrationVisitor) anchorAt(prev, pos token.Pos) nameAnchor {
 	fset := v.pass.Fset
-	o := v.processor.Directives().LookupPos(fset, pos).Optionality()
+	o := v.directives.At(pos).Optionality()
 	anchor, sharesLine := v.aboveLineDirective(pos)
 
 	return nameAnchor{
@@ -282,7 +282,7 @@ func (v *tagMigrationVisitor) anchorAt(prev, pos token.Pos) nameAnchor {
 // the two takes that line for itself and moves the name onto the next, which
 // renumbers what the generator pinned. Writing in front of the line directive
 // leaves the numbering as it stands, and the two comments form one group, which
-// the scanner reads for the code below it.
+// the directive index reads for the code below it.
 func (v *tagMigrationVisitor) aboveLineDirective(pos token.Pos) (anchor token.Pos, sharesLine bool) {
 	fset := v.pass.Fset
 
