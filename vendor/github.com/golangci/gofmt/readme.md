@@ -44,3 +44,11 @@ Theoretically, only the following files are required:
 
 But it's easier to synchronize everything to follow changes.
 But the isolation of `internal` packages from Go can be complex, so maybe, at some point, we will reduce the number of files and so remove the `internal/internal` directory (and the test files).
+
+## License
+
+This project is a hard fork of `cmd/gofmt` (and some internal packages) from [golang/go](https://github.com/golang/go),
+distributed under the same BSD 3-Clause license as Go (see [LICENSE](LICENSE)).
+
+- The original code remains under the copyright of The Go Authors (see [internal/LICENSE](internal/LICENSE) and the file headers).
+- The modifications and additions are copyright of The golangci-lint Authors, under the same license.
