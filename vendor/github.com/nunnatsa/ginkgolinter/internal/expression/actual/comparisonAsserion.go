@@ -25,7 +25,7 @@ type FuncComparisonPayload struct {
 	arg     ast.Expr
 }
 
-func newFuncComparisonPayload(origLeft, leftClone *ast.CallExpr, origRight, rightClone ast.Expr, op token.Token, pass *analysis.Pass) (*FuncComparisonPayload, bool) {
+func newFuncComparisonPayload(origLeft, leftClone *ast.CallExpr, origRight, rightClone ast.Expr, op token.Token, pass *analysis.Pass, haveLenSubMatcher bool) (*FuncComparisonPayload, bool) {
 	funcName, ok := builtinFuncName(origLeft)
 	if !ok {
 		return nil, false
@@ -43,30 +43,18 @@ func newFuncComparisonPayload(origLeft, leftClone *ast.CallExpr, origRight, righ
 	case "len":
 		argType |= LenComparisonActualArgType
 
-		if val.IsValueNumeric() {
-			if val.IsValueZero() {
-				switch op {
-				case token.EQL:
-					argType |= EqualZero
+		argType |= handleZeroVal(val, op)
 
-				case token.NEQ, token.GTR:
-					argType |= GreaterThanZero
-				}
-			} else if val.GetValue().String() == "1" && op == token.GEQ {
-				argType |= GreaterThanZero
-			}
-		}
-
-		if !argType.Is(GreaterThanZero) && op != token.EQL && op != token.NEQ {
+		if !haveLenSubMatcher && !argType.Is(GreaterThanZero) && op != token.EQL && op != token.NEQ {
 			return nil, false
 		}
 
 	case "cap":
-		if op != token.EQL && op != token.NEQ {
+		if !haveLenSubMatcher && op != token.EQL && op != token.NEQ {
 			return nil, false
 		}
 		argType |= CapComparisonActualArgType
-
+		argType |= handleZeroVal(val, op)
 	default:
 		return nil, false
 	}
@@ -78,6 +66,26 @@ func newFuncComparisonPayload(origLeft, leftClone *ast.CallExpr, origRight, righ
 		left:    left,
 		arg:     leftClone.Args[0],
 	}, true
+}
+
+func handleZeroVal(val value.Valuer, op token.Token) ArgType {
+	if !val.IsValueNumeric() {
+		return 0
+	}
+
+	if val.IsValueZero() {
+		switch op {
+		case token.EQL:
+			return EqualZero
+
+		case token.NEQ, token.GTR:
+			return GreaterThanZero
+		}
+	} else if val.GetValue().String() == "1" && op == token.GEQ {
+		return GreaterThanZero
+	}
+
+	return 0
 }
 
 func (f *FuncComparisonPayload) GetLeft() value.Valuer {
