@@ -62,7 +62,14 @@ func (r *LenRule) isApplied(gexp *expression.GomegaExpression, config config.Con
 
 		if gexp.MatcherTypeIs(matcher.BeNumericallyMatcherType) {
 			mtchr := gexp.GetMatcherInfo().(*matcher.BeNumericallyMatcher)
-			return mtchr.GetOp() == token.EQL || mtchr.GetOp() == token.NEQ || gexp.MatcherTypeIs(matcher.EqualZero|matcher.GreaterThanZero)
+			if mtchr.GetOp() == token.EQL || mtchr.GetOp() == token.NEQ || gexp.MatcherTypeIs(matcher.EqualZero|matcher.GreaterThanZero) {
+				return true
+			}
+			return gexp.HaveLenAcceptsSubMatcher()
+		}
+
+		if gexp.MatcherTypeIs(matcher.MultipleMatcherMatherType) {
+			return gexp.HaveLenAcceptsSubMatcher()
 		}
 	}
 
@@ -104,9 +111,13 @@ func (r *LenRule) fixEqual(gexp *expression.GomegaExpression) bool {
 		} else if gexp.MatcherTypeIs(matcher.GreaterThanZero) {
 			gexp.ReverseAssertionFuncLogic()
 			gexp.SetMatcherBeEmpty()
+		} else if gexp.HaveLenAcceptsSubMatcher() {
+			gexp.SetMatcherWrapWithHaveLen()
 		} else {
 			return false
 		}
+	} else if gexp.MatcherTypeIs(matcher.MultipleMatcherMatherType) {
+		gexp.SetMatcherWrapWithHaveLen()
 	} else {
 		return false
 	}
@@ -117,12 +128,20 @@ func (r *LenRule) fixEqual(gexp *expression.GomegaExpression) bool {
 
 func (r *LenRule) fixComparison(gexp *expression.GomegaExpression) bool {
 	actl := gexp.GetActualArg().(*actual.FuncComparisonPayload)
-	if op := actl.GetOp(); op == token.NEQ {
+
+	switch op := actl.GetOp(); op {
+	case token.EQL:
+	case token.NEQ:
 		gexp.ReverseAssertionFuncLogic()
-	} else if op != token.EQL {
-		return false
+	default:
+		return fixNonEqualComparison(gexp, op, actl)
 	}
 
+	fixEqualComparison(gexp, actl)
+	return true
+}
+
+func fixEqualComparison(gexp *expression.GomegaExpression, actl *actual.FuncComparisonPayload) {
 	if gexp.MatcherTypeIs(matcher.BoolValueFalse) {
 		gexp.ReverseAssertionFuncLogic()
 	}
@@ -134,6 +153,27 @@ func (r *LenRule) fixComparison(gexp *expression.GomegaExpression) bool {
 	}
 
 	gexp.ReplaceActual(actl.GetFuncArg())
+}
 
+func fixNonEqualComparison(gexp *expression.GomegaExpression, op token.Token, actl *actual.FuncComparisonPayload) bool {
+	if actl.ArgType().Is(actual.GreaterThanZero) {
+		if !gexp.MatcherTypeIs(matcher.BoolValueFalse) {
+			gexp.ReverseAssertionFuncLogic()
+		}
+		gexp.SetMatcherBeEmpty()
+		gexp.ReplaceActual(actl.GetFuncArg())
+		return true
+	}
+
+	if !gexp.HaveLenAcceptsSubMatcher() {
+		return false
+	}
+
+	if gexp.MatcherTypeIs(matcher.BoolValueFalse) {
+		gexp.ReverseAssertionFuncLogic()
+	}
+	gexp.SetMatcherBeNumerically(op, actl.GetValueExpr())
+	gexp.SetMatcherWrapWithHaveLen()
+	gexp.ReplaceActual(actl.GetFuncArg())
 	return true
 }

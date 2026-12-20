@@ -49,7 +49,14 @@ func (r *CapRule) isApplied(gexp *expression.GomegaExpression, config config.Con
 
 		if gexp.MatcherTypeIs(matcher.BeNumericallyMatcherType) {
 			mtchr := gexp.GetMatcherInfo().(*matcher.BeNumericallyMatcher)
-			return mtchr.GetOp() == token.EQL || mtchr.GetOp() == token.NEQ || gexp.MatcherTypeIs(matcher.EqualZero|matcher.GreaterThanZero)
+			if mtchr.GetOp() == token.EQL || mtchr.GetOp() == token.NEQ || gexp.MatcherTypeIs(matcher.EqualZero|matcher.GreaterThanZero) {
+				return true
+			}
+			return gexp.HaveLenAcceptsSubMatcher()
+		}
+
+		if gexp.MatcherTypeIs(matcher.MultipleMatcherMatherType) {
+			return gexp.HaveLenAcceptsSubMatcher()
 		}
 	}
 
@@ -86,6 +93,9 @@ func (r *CapRule) fixEqual(gexp *expression.GomegaExpression) bool {
 			return false
 		}
 
+	case *matcher.MultipleMatchersMatcher:
+		gexp.SetMatcherWrapWithHaveCap()
+
 	default:
 		return false
 	}
@@ -100,7 +110,25 @@ func (r *CapRule) fixComparison(gexp *expression.GomegaExpression) bool {
 	if op := actl.GetOp(); op == token.NEQ {
 		gexp.ReverseAssertionFuncLogic()
 	} else if op != token.EQL {
-		return false
+		if actl.ArgType().Is(actual.GreaterThanZero) {
+			if !gexp.MatcherTypeIs(matcher.BoolValueFalse) {
+				gexp.ReverseAssertionFuncLogic()
+			}
+			gexp.SetMatcherCapZero()
+			gexp.ReplaceActual(actl.GetFuncArg())
+			return true
+		}
+
+		if !gexp.HaveLenAcceptsSubMatcher() {
+			return false
+		}
+		if gexp.MatcherTypeIs(matcher.BoolValueFalse) {
+			gexp.ReverseAssertionFuncLogic()
+		}
+		gexp.SetMatcherBeNumerically(op, actl.GetValueExpr())
+		gexp.SetMatcherWrapWithHaveCap()
+		gexp.ReplaceActual(actl.GetFuncArg())
+		return true
 	}
 
 	gexp.SetMatcherCap(actl.GetValueExpr())
@@ -124,6 +152,8 @@ func (r *CapRule) handleBeNumerically(gexp *expression.GomegaExpression, mtchr *
 	} else if gexp.MatcherTypeIs(matcher.GreaterThanZero) {
 		gexp.ReverseAssertionFuncLogic()
 		gexp.SetMatcherCapZero()
+	} else if gexp.HaveLenAcceptsSubMatcher() {
+		gexp.SetMatcherWrapWithHaveCap()
 	} else {
 		return false
 	}
