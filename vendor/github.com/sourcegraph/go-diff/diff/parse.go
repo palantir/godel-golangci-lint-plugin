@@ -558,6 +558,21 @@ func handleEmpty(fd *FileDiff) (wasEmpty bool) {
 	if success && (isCopy || isRename) && fd.OrigName == "" && fd.NewName == "" {
 		diffArgs := headers[0].value()
 
+		// With --no-prefix, the from/to names already match the entire
+		// argument list. Check this before assuming a two-byte prefix.
+		pair := gitRenameHeaderPair
+		if isCopy {
+			pair = gitCopyHeaderPair
+		}
+		if from, to, ok := headers.pairIndices(pair); ok {
+			orig := strings.TrimSuffix(headers[from].value(), "\r")
+			next := strings.TrimSuffix(headers[to].value(), "\r")
+			if strings.TrimSuffix(diffArgs, "\r") == orig+" "+next {
+				fd.OrigName, fd.NewName = orig, next
+				return true
+			}
+		}
+
 		tryReconstruct := func(header gitExtendedHeader, whichFile int, result *string) {
 			rawFilename := header.value()
 			rawFilename = strings.TrimSuffix(rawFilename, "\r")
@@ -649,6 +664,7 @@ type HunksReader struct {
 func (r *HunksReader) ReadHunk() (*Hunk, error) {
 	r.hunk = nil
 	lastLineFromOrig := true
+	var origLinesRead, newLinesRead int32
 	var line []byte
 	var err error
 	for {
@@ -699,9 +715,10 @@ func (r *HunksReader) ReadHunk() (*Hunk, error) {
 		} else {
 			// Read hunk body line.
 
-			// If the line starts with `---` and the next one with `+++` we're
-			// looking at a non-extended file header and need to abort.
-			if bytes.HasPrefix(line, []byte("---")) {
+			// Once both ranges are complete, a ---/+++ pair followed by a hunk
+			// header can start another file. Before then, the pair can be data.
+			if origLinesRead >= r.hunk.OrigLines && newLinesRead >= r.hunk.NewLines &&
+				bytes.HasPrefix(line, []byte("---")) {
 				ok, err := r.reader.nextLineStartsWith("+++")
 				if err != nil {
 					return r.hunk, err
@@ -754,6 +771,16 @@ func (r *HunksReader) ReadHunk() (*Hunk, error) {
 
 			if len(line) > 0 {
 				lastLineFromOrig = line[0] == '-'
+			}
+			// An empty line may be context whose leading space was stripped.
+			switch {
+			case len(line) == 0 || line[0] == ' ':
+				origLinesRead++
+				newLinesRead++
+			case line[0] == '-':
+				origLinesRead++
+			case line[0] == '+':
+				newLinesRead++
 			}
 
 			r.hunk.Body = append(r.hunk.Body, line...)
