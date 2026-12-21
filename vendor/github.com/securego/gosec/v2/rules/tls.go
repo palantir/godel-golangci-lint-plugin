@@ -17,9 +17,9 @@
 package rules
 
 import (
-	"crypto/tls"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -40,30 +40,104 @@ type insecureConfigTLS struct {
 	maxVersionSet    bool
 }
 
-var tlsVersionMap = map[string]int64{
-	"VersionTLS10": tls.VersionTLS10,
-	"VersionTLS11": tls.VersionTLS11,
-	"VersionTLS12": tls.VersionTLS12,
-	"VersionTLS13": tls.VersionTLS13,
-}
-
-func (t *insecureConfigTLS) mapVersion(version string) int64 {
-	return tlsVersionMap[version]
-}
+// maxCipherSuitesDepth bounds how many variables and append calls are
+// followed to find the cipher suites of a tls.Config.
+const maxCipherSuitesDepth = 8
 
 func (t *insecureConfigTLS) processTLSCipherSuites(n ast.Node, c *gosec.Context) *issue.Issue {
-	if ciphers, ok := n.(*ast.CompositeLit); ok {
-		for _, elt := range ciphers.Elts {
-			if ident, ok := elt.(*ast.SelectorExpr); ok {
-				cipherName := ident.Sel.Name
-				if !slices.Contains(t.goodCiphers, cipherName) {
-					msg := fmt.Sprintf("TLS Bad Cipher Suite: %s", cipherName)
-					return c.NewIssue(ident, t.ID(), msg, issue.High, issue.High)
-				}
+	return t.checkCipherSuites(n, c, 0)
+}
+
+// checkCipherSuites reports the first cipher suite outside the good list in a
+// slice literal, a variable holding one, or an append call building one.
+func (t *insecureConfigTLS) checkCipherSuites(n ast.Node, c *gosec.Context, depth int) *issue.Issue {
+	if depth > maxCipherSuitesDepth {
+		return nil
+	}
+	switch e := n.(type) {
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if issue := t.checkCipherSuite(elt, c); issue != nil {
+				return issue
+			}
+		}
+	case *ast.ParenExpr:
+		return t.checkCipherSuites(e.X, c, depth+1)
+	case *ast.Ident:
+		if obj := c.Info.ObjectOf(e); obj != nil {
+			if init := t.findDefinition(obj, c); init != nil {
+				return t.checkCipherSuites(init, c, depth+1)
+			}
+		}
+	case *ast.CallExpr:
+		if !isBuiltinAppend(e, c) || len(e.Args) == 0 {
+			return nil
+		}
+		if issue := t.checkCipherSuites(e.Args[0], c, depth+1); issue != nil {
+			return issue
+		}
+		if e.Ellipsis.IsValid() {
+			if len(e.Args) == 2 {
+				return t.checkCipherSuites(e.Args[1], c, depth+1)
+			}
+			return nil
+		}
+		for _, arg := range e.Args[1:] {
+			if issue := t.checkCipherSuite(arg, c); issue != nil {
+				return issue
 			}
 		}
 	}
 	return nil
+}
+
+func (t *insecureConfigTLS) checkCipherSuite(elt ast.Expr, c *gosec.Context) *issue.Issue {
+	if ident, ok := elt.(*ast.SelectorExpr); ok {
+		cipherName := ident.Sel.Name
+		if !slices.Contains(t.goodCiphers, cipherName) {
+			msg := fmt.Sprintf("TLS Bad Cipher Suite: %s", cipherName)
+			return c.NewIssue(ident, t.ID(), msg, issue.High, issue.High)
+		}
+	}
+	return nil
+}
+
+func isBuiltinAppend(call *ast.CallExpr, c *gosec.Context) bool {
+	ident, ok := call.Fun.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	builtin, ok := c.Info.Uses[ident].(*types.Builtin)
+	return ok && builtin.Name() == "append"
+}
+
+// postQuantumCurves are the hybrid ML-KEM key exchanges in crypto/tls. Since
+// Go 1.24 a nil CurvePreferences enables X25519MLKEM768 by default (and from
+// Go 1.26 SecP256r1MLKEM768 and SecP384r1MLKEM1024 too); setting the field
+// enables only the listed key exchanges.
+var postQuantumCurves = []string{
+	"X25519MLKEM768",
+	"SecP256r1MLKEM768",
+	"SecP384r1MLKEM1024",
+	"MLKEM1024",
+}
+
+func (t *insecureConfigTLS) processTLSCurvePreferences(n ast.Node, c *gosec.Context) *issue.Issue {
+	curves, ok := n.(*ast.CompositeLit)
+	if !ok || len(curves.Elts) == 0 {
+		// Unset, empty or non-literal values keep the default or cannot be resolved.
+		return nil
+	}
+	for _, elt := range curves.Elts {
+		ident, ok := elt.(*ast.SelectorExpr)
+		if !ok {
+			return nil
+		}
+		if slices.Contains(postQuantumCurves, ident.Sel.Name) {
+			return nil
+		}
+	}
+	return c.NewIssue(curves, t.ID(), "TLS CurvePreferences disables post-quantum key exchange", issue.Low, issue.High)
 }
 
 func (t *insecureConfigTLS) resolveTLSVersion(expr ast.Expr, c *gosec.Context) int64 {
@@ -71,29 +145,26 @@ func (t *insecureConfigTLS) resolveTLSVersion(expr ast.Expr, c *gosec.Context) i
 		return val
 	}
 
-	if se, ok := expr.(*ast.SelectorExpr); ok {
-		if x, ok := se.X.(*ast.Ident); ok {
-			if ip, ok := gosec.GetImportPath(x.Name, c); ok && ip == "crypto/tls" {
-				return t.mapVersion(se.Sel.Name)
-			}
+	if tv, ok := c.Info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.Int {
+		if val, exact := constant.Int64Val(tv.Value); exact {
+			return val
 		}
 	}
 
-	if id, ok := expr.(*ast.Ident); ok {
-		obj := c.Info.ObjectOf(id)
-		if obj != nil {
-			init := t.findDefinition(obj, c)
-			if init != nil {
-				if val, err := gosec.GetInt(init); err == nil {
-					return val
-				}
-				if se, ok := init.(*ast.SelectorExpr); ok {
-					if x, ok := se.X.(*ast.Ident); ok {
-						if ip, ok := gosec.GetImportPath(x.Name, c); ok && ip == "crypto/tls" {
-							return t.mapVersion(se.Sel.Name)
-						}
-					}
-				}
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return t.resolveTLSVersion(e.X, c)
+	case *ast.CallExpr:
+		// A type conversion such as uint16(v) keeps the value of v.
+		if len(e.Args) == 1 {
+			if tv, ok := c.Info.Types[e.Fun]; ok && tv.IsType() {
+				return t.resolveTLSVersion(e.Args[0], c)
+			}
+		}
+	case *ast.Ident:
+		if obj := c.Info.ObjectOf(e); obj != nil {
+			if init := t.findDefinition(obj, c); init != nil {
+				return t.resolveTLSVersion(init, c)
 			}
 		}
 	}
@@ -183,6 +254,9 @@ func (t *insecureConfigTLS) processTLSConfVal(key ast.Expr, value ast.Expr, c *g
 
 		case "CipherSuites":
 			return t.processTLSCipherSuites(value, c)
+
+		case "CurvePreferences":
+			return t.processTLSCurvePreferences(value, c)
 		}
 	}
 	return nil
@@ -274,8 +348,13 @@ func (t *insecureConfigTLS) resetVersion() {
 }
 
 func (t *insecureConfigTLS) Match(n ast.Node, c *gosec.Context) (*issue.Issue, error) {
-	if complit, ok := n.(*ast.CompositeLit); ok && complit.Type != nil {
-		actualType := c.Info.TypeOf(complit.Type)
+	if complit, ok := n.(*ast.CompositeLit); ok {
+		// Use the type of the literal itself rather than complit.Type, which is
+		// nil when the type is elided as in []*tls.Config{{MinVersion: v}}.
+		actualType := c.Info.TypeOf(complit)
+		if ptr, ok := actualType.(*types.Pointer); ok {
+			actualType = ptr.Elem()
+		}
 		if actualType != nil && actualType.String() == t.requiredType {
 			defer t.resetVersion()
 			for _, elt := range complit.Elts {

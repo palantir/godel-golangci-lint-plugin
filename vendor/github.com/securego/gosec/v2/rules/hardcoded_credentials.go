@@ -20,6 +20,7 @@ import (
 	"go/token"
 	"regexp"
 	"strconv"
+	"strings"
 
 	zxcvbn "github.com/ccojocar/zxcvbn-go"
 
@@ -56,6 +57,14 @@ var secretsPatterns = [...]secretPattern{
 		regexp: regexp.MustCompile(`-----BEGIN PGP PRIVATE KEY BLOCK-----`),
 	},
 	{
+		name:   "SSH (OpenSSH) private key",
+		regexp: regexp.MustCompile(`-----BEGIN OPENSSH PRIVATE KEY-----`),
+	},
+	{
+		name:   "PKCS#8 private key",
+		regexp: regexp.MustCompile(`-----BEGIN (?:ENCRYPTED )?PRIVATE KEY-----`),
+	},
+	{
 		name:   "Slack Token",
 		regexp: regexp.MustCompile(`xox[pborsa]-[0-9]{12}-[0-9]{12}-[0-9]{12}-[a-z0-9]{32}`),
 	},
@@ -86,6 +95,30 @@ var secretsPatterns = [...]secretPattern{
 	{
 		name:   "GitHub action temporary token",
 		regexp: regexp.MustCompile(`ghs_[a-zA-Z0-9]{36}`),
+	},
+	{
+		name:   "GitHub OAuth access token",
+		regexp: regexp.MustCompile(`gho_[a-zA-Z0-9]{36}`),
+	},
+	{
+		name:   "GitHub user-to-server token",
+		regexp: regexp.MustCompile(`ghu_[a-zA-Z0-9]{36}`),
+	},
+	{
+		name:   "GitHub refresh token",
+		regexp: regexp.MustCompile(`ghr_[a-zA-Z0-9]{36}`),
+	},
+	{
+		name:   "GitLab personal access token",
+		regexp: regexp.MustCompile(`glpat-[0-9a-zA-Z_-]{20,}`),
+	},
+	{
+		name:   "npm access token",
+		regexp: regexp.MustCompile(`npm_[a-zA-Z0-9]{36}`),
+	},
+	{
+		name:   "Hugging Face access token",
+		regexp: regexp.MustCompile(`hf_[a-zA-Z0-9]{34,}`),
 	},
 	{
 		name:   "Google API Key", // Also Google Cloud Platform, Gmail, Drive, YouTube, etc.
@@ -167,18 +200,13 @@ var secretsPatterns = [...]secretPattern{
 		name:   "Twitter OAuth",
 		regexp: regexp.MustCompile(`[tT][wW][iI][tT][tT][eE][rR].*[''|"][0-9a-zA-Z]{35,44}[''|"]`),
 	},
-
 	{
-		name:   "GitHub personal access token",
-		regexp: regexp.MustCompile(`ghp_[a-zA-Z0-9]{36}`),
+		name:   "Anthropic API Key",
+		regexp: regexp.MustCompile(`sk-ant-(?:api03|admin01)-[a-zA-Z0-9_\-]{93}AA`),
 	},
 	{
-		name:   "GitHub fine-grained access token",
-		regexp: regexp.MustCompile(`github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}`),
-	},
-	{
-		name:   "GitHub action temporary token",
-		regexp: regexp.MustCompile(`ghs_[a-zA-Z0-9]{36}`),
+		name:   "OpenAI API Key", // legacy, project and service account keys all embed "T3BlbkFJ" (base64 for "OpenAI")
+		regexp: regexp.MustCompile(`sk-[a-zA-Z0-9_\-]{20,}T3BlbkFJ[a-zA-Z0-9_\-]{20,}`),
 	},
 }
 
@@ -216,6 +244,12 @@ func (r *credentials) isHighEntropyString(str string) bool {
 			entropyPerChar >= r.perCharThreshold))
 	gosec.GlobalCache.Add(key, res)
 	return res
+}
+
+// PEM private keys skip the entropy check, which would only see their fixed "-----BEGIN" header.
+func (r *credentials) shouldMatchSecretPatterns(val string) bool {
+	return r.ignoreEntropy || r.isHighEntropyString(val) ||
+		(strings.Contains(val, "-----BEGIN ") && strings.Contains(val, "PRIVATE KEY"))
 }
 
 type secretResult struct {
@@ -256,32 +290,47 @@ func (r *credentials) Match(n ast.Node, ctx *gosec.Context) (*issue.Issue, error
 	return nil, nil
 }
 
+// assignedName returns the name a credential is assigned to or compared
+// with: a variable (password), a struct field (cfg.Password) or a string map
+// key (m["password"]).
+func assignedName(lhs ast.Expr) (string, bool) {
+	switch lhs := lhs.(type) {
+	case *ast.Ident:
+		return lhs.Name, true
+	case *ast.SelectorExpr:
+		return lhs.Sel.Name, true
+	case *ast.IndexExpr:
+		if key, err := gosec.GetString(lhs.Index); err == nil {
+			return key, true
+		}
+	}
+	return "", false
+}
+
 func (r *credentials) matchAssign(assign *ast.AssignStmt, ctx *gosec.Context) (*issue.Issue, error) {
 	for _, i := range assign.Lhs {
-		if ident, ok := i.(*ast.Ident); ok {
-			// First check LHS to find anything being assigned to variables whose name appears to be a cred
-			if gosec.RegexMatchWithCache(r.pattern, ident.Name) {
-				for _, e := range assign.Rhs {
-					if val, err := gosec.GetString(e); err == nil {
-						if r.ignoreEntropy || (!r.ignoreEntropy && r.isHighEntropyString(val)) {
-							return ctx.NewIssue(assign, r.ID(), r.What, r.Severity, r.Confidence), nil
-						}
+		// First check LHS to find anything being assigned to names that appear to be a cred
+		if name, ok := assignedName(i); ok && gosec.RegexMatchWithCache(r.pattern, name) {
+			for _, e := range assign.Rhs {
+				if val, err := gosec.GetString(e); err == nil {
+					if r.ignoreEntropy || (!r.ignoreEntropy && r.isHighEntropyString(val)) {
+						return ctx.NewIssue(assign, r.ID(), r.What, r.Severity, r.Confidence), nil
 					}
 				}
 			}
+		}
+	}
 
-			// Now that no names were matched, match the RHS to see if the actual values being assigned are creds
-			for _, e := range assign.Rhs {
-				val, err := gosec.GetString(e)
-				if err != nil {
-					continue
-				}
+	// Now that no names were matched, match the RHS to see if the actual values being assigned are creds
+	for _, e := range assign.Rhs {
+		val, err := gosec.GetString(e)
+		if err != nil {
+			continue
+		}
 
-				if r.ignoreEntropy || r.isHighEntropyString(val) {
-					if ok, patternName := r.isSecretPattern(val); ok {
-						return ctx.NewIssue(assign, r.ID(), fmt.Sprintf("%s: %s", r.What, patternName), r.Severity, r.Confidence), nil
-					}
-				}
+		if r.shouldMatchSecretPatterns(val) {
+			if ok, patternName := r.isSecretPattern(val); ok {
+				return ctx.NewIssue(assign, r.ID(), fmt.Sprintf("%s: %s", r.What, patternName), r.Severity, r.Confidence), nil
 			}
 		}
 	}
@@ -308,7 +357,7 @@ func (r *credentials) matchValueSpec(valueSpec *ast.ValueSpec, ctx *gosec.Contex
 	// Now that no variable names have been matched, match the actual values to find any creds
 	for _, ident := range valueSpec.Values {
 		if val, err := gosec.GetString(ident); err == nil {
-			if r.ignoreEntropy || r.isHighEntropyString(val) {
+			if r.shouldMatchSecretPatterns(val) {
 				if ok, patternName := r.isSecretPattern(val); ok {
 					return ctx.NewIssue(valueSpec, r.ID(), fmt.Sprintf("%s: %s", r.What, patternName), r.Severity, r.Confidence), nil
 				}
@@ -321,16 +370,14 @@ func (r *credentials) matchValueSpec(valueSpec *ast.ValueSpec, ctx *gosec.Contex
 
 func (r *credentials) matchEqualityCheck(binaryExpr *ast.BinaryExpr, ctx *gosec.Context) (*issue.Issue, error) {
 	if binaryExpr.Op == token.EQL || binaryExpr.Op == token.NEQ {
-		ident, ok := binaryExpr.X.(*ast.Ident)
+		name, ok := assignedName(binaryExpr.X)
+		valueNode := binaryExpr.Y
 		if !ok {
-			ident, _ = binaryExpr.Y.(*ast.Ident)
+			name, ok = assignedName(binaryExpr.Y)
+			valueNode = binaryExpr.X
 		}
 
-		if ident != nil && gosec.RegexMatchWithCache(r.pattern, ident.Name) {
-			valueNode := binaryExpr.Y
-			if !ok {
-				valueNode = binaryExpr.X
-			}
+		if ok && gosec.RegexMatchWithCache(r.pattern, name) {
 			if val, err := gosec.GetString(valueNode); err == nil {
 				if r.ignoreEntropy || (!r.ignoreEntropy && r.isHighEntropyString(val)) {
 					return ctx.NewIssue(binaryExpr, r.ID(), r.What, r.Severity, r.Confidence), nil
@@ -347,7 +394,7 @@ func (r *credentials) matchEqualityCheck(binaryExpr *ast.BinaryExpr, ctx *gosec.
 
 		if ok && identStrConst.Kind == token.STRING {
 			s, _ := gosec.GetString(identStrConst)
-			if r.ignoreEntropy || r.isHighEntropyString(s) {
+			if r.shouldMatchSecretPatterns(s) {
 				if ok, patternName := r.isSecretPattern(s); ok {
 					return ctx.NewIssue(binaryExpr, r.ID(), fmt.Sprintf("%s: %s", r.What, patternName), r.Severity, r.Confidence), nil
 				}
@@ -384,7 +431,7 @@ func (r *credentials) matchCompositeLit(lit *ast.CompositeLit, ctx *gosec.Contex
 
 			// Separately check value for specific secret patterns (regardless of key)
 			if val, err := gosec.GetString(kv.Value); err == nil {
-				if r.ignoreEntropy || r.isHighEntropyString(val) {
+				if r.shouldMatchSecretPatterns(val) {
 					if ok, patternName := r.isSecretPattern(val); ok {
 						return ctx.NewIssue(lit, r.ID(), fmt.Sprintf("%s: %s", r.What, patternName), r.Severity, r.Confidence), nil
 					}

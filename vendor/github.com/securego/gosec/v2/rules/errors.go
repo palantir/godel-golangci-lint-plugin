@@ -46,25 +46,52 @@ func returnsError(callExpr *ast.CallExpr, ctx *gosec.Context) int {
 	return -1
 }
 
+// isWhitelisted reports whether the call is on the allowlist. A call made
+// through an imported package is also looked up by the package's own name, so
+// renaming the import does not change the result.
+func (r *noErrorCheck) isWhitelisted(callExpr *ast.CallExpr, ctx *gosec.Context) bool {
+	if r.whitelist.ContainsCallExpr(callExpr, ctx) != nil {
+		return true
+	}
+	if sel, ok := callExpr.Fun.(*ast.SelectorExpr); ok {
+		if id, ok := sel.X.(*ast.Ident); ok {
+			if pkg, ok := ctx.Info.Uses[id].(*types.PkgName); ok {
+				return r.whitelist.Contains(pkg.Imported().Name(), sel.Sel.Name)
+			}
+		}
+	}
+	return false
+}
+
 func (r *noErrorCheck) Match(n ast.Node, ctx *gosec.Context) (*issue.Issue, error) {
 	switch stmt := n.(type) {
 	case *ast.AssignStmt:
 		cfg := ctx.Config
 		if enabled, err := cfg.IsGlobalEnabled(gosec.Audit); err == nil && enabled {
-			for _, expr := range stmt.Rhs {
-				if callExpr, ok := expr.(*ast.CallExpr); ok && r.whitelist.ContainsCallExpr(expr, ctx) == nil {
-					pos := returnsError(callExpr, ctx)
-					if pos < 0 || pos >= len(stmt.Lhs) {
-						return nil, nil
-					}
-					if id, ok := stmt.Lhs[pos].(*ast.Ident); ok && id.Name == "_" {
-						return ctx.NewIssue(n, r.ID(), r.What, r.Severity, r.Confidence), nil
-					}
+			for i, expr := range stmt.Rhs {
+				callExpr, ok := expr.(*ast.CallExpr)
+				if !ok || r.isWhitelisted(callExpr, ctx) {
+					continue
+				}
+				pos := returnsError(callExpr, ctx)
+				if pos < 0 {
+					continue
+				}
+				// In a, b := f(), g() each call yields one value, which is
+				// assigned to the operand at the same index.
+				if len(stmt.Rhs) > 1 {
+					pos = i
+				}
+				if pos >= len(stmt.Lhs) {
+					continue
+				}
+				if id, ok := stmt.Lhs[pos].(*ast.Ident); ok && id.Name == "_" {
+					return ctx.NewIssue(n, r.ID(), r.What, r.Severity, r.Confidence), nil
 				}
 			}
 		}
 	case *ast.ExprStmt:
-		if callExpr, ok := stmt.X.(*ast.CallExpr); ok && r.whitelist.ContainsCallExpr(stmt.X, ctx) == nil {
+		if callExpr, ok := stmt.X.(*ast.CallExpr); ok && !r.isWhitelisted(callExpr, ctx) {
 			pos := returnsError(callExpr, ctx)
 			if pos >= 0 {
 				return ctx.NewIssue(n, r.ID(), r.What, r.Severity, r.Confidence), nil

@@ -440,14 +440,45 @@ func (gosec *Analyzer) load(pkgPath string, buildTags []string) ([]*packages.Pac
 		BuildFlags: CLIBuildTags(buildTags),
 		Tests:      gosec.tests,
 	}
+	patterns := packageFiles
 	if modRoot := FindModuleRoot(abspath); modRoot != "" {
 		conf.Dir = modRoot
+		// Load module packages as a unit. go/packages chunks long filename
+		// lists into incomplete packages, losing cross-file type information.
+		// Keep the ad-hoc file route for sources outside a module.
+		patterns = []string{abspath}
+		conf.Mode |= packages.NeedForTest
 	}
-	pkgs, err := packages.Load(conf, packageFiles...)
+	pkgs, err := packages.Load(conf, patterns...)
 	if err != nil {
 		return []*packages.Package{}, fmt.Errorf("loading files from package %q: %w", pkgPath, err)
 	}
-	return pkgs, nil
+	return gosec.selectTestVariants(pkgs), nil
+}
+
+// selectTestVariants avoids scanning a production package twice when its
+// test-augmented variant is present. External tests remain distinct packages.
+// Keep any errored base so Process can report every loader error.
+func (gosec *Analyzer) selectTestVariants(pkgs []*packages.Package) []*packages.Package {
+	if !gosec.tests {
+		return pkgs
+	}
+	augmented := make(map[string]struct{})
+	for _, pkg := range pkgs {
+		if pkg.ForTest != "" && pkg.PkgPath == pkg.ForTest {
+			augmented[pkg.PkgPath] = struct{}{}
+		}
+	}
+	selected := make([]*packages.Package, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		if pkg.ForTest == "" && len(pkg.Errors) == 0 && !pkg.IllTyped {
+			if _, duplicated := augmented[pkg.PkgPath]; duplicated {
+				continue
+			}
+		}
+		selected = append(selected, pkg)
+	}
+	return selected
 }
 
 // CheckRules runs analysis on the given package.
