@@ -27,9 +27,10 @@ const maxTaintDepth = 50
 // maxCallerEdges caps the number of incoming call graph edges examined per function
 // in isParameterTainted. CHA over-approximates call graphs (every interface method
 // call fans out to ALL implementations), so a function can have thousands of callers.
-// Incoming edges are sorted before this cap is applied so that any truncation is
-// deterministic, while the limit covers the reported ~600-edge case without
-// removing the bound that prevents combinatorial explosion on CHA graphs.
+// Incoming edges are always sorted before this cap is applied so traversal order
+// (and therefore findings, given the shared visited map) stays deterministic both
+// below and above the limit. The bound still covers the reported ~600-edge case
+// without removing the hang-prevention introduced for wide CHA graphs.
 const maxCallerEdges = 1024
 
 // isContextType checks if a type is context.Context.
@@ -94,6 +95,10 @@ type Sink struct {
 	// The sink only fires when every guarded argument's type implements (or equals)
 	// the named interface/type. When empty, no type constraint is applied.
 	ArgTypeGuards map[int]string
+
+	// IsArgSafe optionally proves that a checked argument is safe for this sink,
+	// even when it contains tainted data. A nil predicate preserves taint checking.
+	IsArgSafe func(ssa.Value) bool
 }
 
 // resolveOriginalType traces back through SSA interface-conversion instructions
@@ -381,6 +386,9 @@ func (a *Analyzer) analyzeFunctionSinks(fn *ssa.Function) []Result {
 
 			// Check if any of the specified arguments are tainted
 			for _, arg := range argsToCheck {
+				if sink.IsArgSafe != nil && sink.IsArgSafe(arg) {
+					continue
+				}
 				if a.isTainted(arg, fn, make(map[ssa.Value]bool), 0) {
 					results = append(results, Result{
 						Sink:    sink,
@@ -858,6 +866,36 @@ func (a *Analyzer) isSourceFuncCall(call *ssa.Call) bool {
 	return false
 }
 
+// sortedCallerEdges returns a stable copy of incoming CHA edges ordered by
+// caller identity and call-site position. Callers always walk this order so
+// findings do not depend on CHA construction order.
+func sortedCallerEdges(in []*callgraph.Edge) []*callgraph.Edge {
+	inEdges := append([]*callgraph.Edge(nil), in...)
+	sort.SliceStable(inEdges, func(i, j int) bool {
+		left, right := inEdges[i], inEdges[j]
+		leftName, rightName := "", ""
+		if left.Caller != nil && left.Caller.Func != nil {
+			leftName = left.Caller.Func.String()
+		}
+		if right.Caller != nil && right.Caller.Func != nil {
+			rightName = right.Caller.Func.String()
+		}
+		if leftName != rightName {
+			return leftName < rightName
+		}
+
+		leftPos, rightPos := token.NoPos, token.NoPos
+		if left.Site != nil {
+			leftPos = left.Site.Pos()
+		}
+		if right.Site != nil {
+			rightPos = right.Site.Pos()
+		}
+		return leftPos < rightPos
+	})
+	return inEdges
+}
+
 // isParameterTainted checks if a function parameter receives tainted data.
 //
 // A parameter is tainted if:
@@ -947,37 +985,10 @@ func (a *Analyzer) isParameterTainted(param *ssa.Parameter, fn *ssa.Function, vi
 		adjustedIdx = paramIdx
 	}
 
-	// Sorting only matters when the cap will truncate the edge set. For smaller
-	// caller sets, inspect the call graph's existing slice directly so ordinary
-	// functions do not pay an unnecessary O(n log n) cost.
-	inEdges := node.In
-	if len(node.In) > maxCallerEdges {
-		// Sort incoming edges before capping so the result does not depend on the
-		// iteration order used while CHA builds its graph.
-		inEdges = append([]*callgraph.Edge(nil), node.In...)
-		sort.SliceStable(inEdges, func(i, j int) bool {
-			left, right := inEdges[i], inEdges[j]
-			leftName, rightName := "", ""
-			if left.Caller != nil && left.Caller.Func != nil {
-				leftName = left.Caller.Func.String()
-			}
-			if right.Caller != nil && right.Caller.Func != nil {
-				rightName = right.Caller.Func.String()
-			}
-			if leftName != rightName {
-				return leftName < rightName
-			}
-
-			leftPos, rightPos := token.NoPos, token.NoPos
-			if left.Site != nil {
-				leftPos = left.Site.Pos()
-			}
-			if right.Site != nil {
-				rightPos = right.Site.Pos()
-			}
-			return leftPos < rightPos
-		})
-	}
+	// Always sort a copy of the incoming edges. CHA builds node.In in an
+	// unstable order; with a shared visited map that order can flip which
+	// path wins even when the set is smaller than maxCallerEdges (#1814).
+	inEdges := sortedCallerEdges(node.In)
 
 	// Check each caller, capping at maxCallerEdges to avoid combinatorial
 	// explosion from CHA over-approximation of interface method calls.
@@ -1216,6 +1227,9 @@ func (a *Analyzer) isFieldTaintedViaCall(call *ssa.Call, fieldIdx int, callee *s
 		return false
 	}
 
+	// Callee values are shared by all call sites, so track them per call site.
+	calleeVisited := make(map[ssa.Value]bool)
+
 	// Find all Return instructions in the callee
 	for _, block := range callee.Blocks {
 		for _, instr := range block.Instrs {
@@ -1230,7 +1244,7 @@ func (a *Analyzer) isFieldTaintedViaCall(call *ssa.Call, fieldIdx int, callee *s
 					continue
 				}
 				// Check stores to this alloc's field at fieldIdx
-				if a.isFieldOfAllocTaintedInCallee(alloc, fieldIdx, callee, call, callerFn, visited, depth+1) {
+				if a.isFieldOfAllocTaintedInCallee(alloc, fieldIdx, callee, call, callerFn, visited, calleeVisited, depth+1) {
 					return true
 				}
 			}
@@ -1242,15 +1256,15 @@ func (a *Analyzer) isFieldTaintedViaCall(call *ssa.Call, fieldIdx int, callee *s
 
 // isFieldOfAllocTaintedInCallee checks if a specific field of an allocated struct
 // (inside a callee function) receives tainted data from the caller's arguments.
-func (a *Analyzer) isFieldOfAllocTaintedInCallee(alloc *ssa.Alloc, fieldIdx int, callee *ssa.Function, call *ssa.Call, callerFn *ssa.Function, visited map[ssa.Value]bool, depth int) bool {
+func (a *Analyzer) isFieldOfAllocTaintedInCallee(alloc *ssa.Alloc, fieldIdx int, callee *ssa.Function, call *ssa.Call, callerFn *ssa.Function, visited, calleeVisited map[ssa.Value]bool, depth int) bool {
 	if alloc.Referrers() == nil || depth > maxTaintDepth {
 		return false
 	}
 
-	if visited[alloc] {
+	if calleeVisited[alloc] {
 		return false
 	}
-	visited[alloc] = true
+	calleeVisited[alloc] = true
 	for _, ref := range *alloc.Referrers() {
 		fa, ok := ref.(*ssa.FieldAddr)
 		if !ok || fa.Field != fieldIdx {
@@ -1266,7 +1280,7 @@ func (a *Analyzer) isFieldOfAllocTaintedInCallee(alloc *ssa.Alloc, fieldIdx int,
 			}
 			// Check if the stored value traces back to a tainted caller argument.
 			// Map callee parameters back to caller arguments.
-			if a.isCalleValueTainted(store.Val, callee, call, callerFn, visited, depth+1) {
+			if a.isCalleValueTainted(store.Val, callee, call, callerFn, visited, calleeVisited, depth+1) {
 				return true
 			}
 		}
@@ -1276,16 +1290,16 @@ func (a *Analyzer) isFieldOfAllocTaintedInCallee(alloc *ssa.Alloc, fieldIdx int,
 
 // isCalleValueTainted checks if a value inside a callee is tainted, mapping
 // callee parameters back to the actual caller arguments for interprocedural analysis.
-func (a *Analyzer) isCalleValueTainted(v ssa.Value, callee *ssa.Function, call *ssa.Call, callerFn *ssa.Function, visited map[ssa.Value]bool, depth int) bool {
+func (a *Analyzer) isCalleValueTainted(v ssa.Value, callee *ssa.Function, call *ssa.Call, callerFn *ssa.Function, visited, calleeVisited map[ssa.Value]bool, depth int) bool {
 	if v == nil || depth > maxTaintDepth {
 		return false
 	}
 
 	// Prevent infinite recursion on cyclic SSA value graphs
-	if visited[v] {
+	if calleeVisited[v] {
 		return false
 	}
-	visited[v] = true
+	calleeVisited[v] = true
 
 	// If the value is a callee parameter, map it to the caller's argument
 	if param, ok := v.(*ssa.Parameter); ok {
@@ -1312,7 +1326,7 @@ func (a *Analyzer) isCalleValueTainted(v ssa.Value, callee *ssa.Function, call *
 			return true
 		}
 		for _, arg := range innerCall.Call.Args {
-			if a.isCalleValueTainted(arg, callee, call, callerFn, visited, depth+1) {
+			if a.isCalleValueTainted(arg, callee, call, callerFn, visited, calleeVisited, depth+1) {
 				return true
 			}
 		}
@@ -1321,13 +1335,13 @@ func (a *Analyzer) isCalleValueTainted(v ssa.Value, callee *ssa.Function, call *
 
 	// For Extract (tuple unpacking), trace the tuple
 	if extract, ok := v.(*ssa.Extract); ok {
-		return a.isCalleValueTainted(extract.Tuple, callee, call, callerFn, visited, depth+1)
+		return a.isCalleValueTainted(extract.Tuple, callee, call, callerFn, visited, calleeVisited, depth+1)
 	}
 
 	// For Phi, check all edges
 	if phi, ok := v.(*ssa.Phi); ok {
 		for _, edge := range phi.Edges {
-			if a.isCalleValueTainted(edge, callee, call, callerFn, visited, depth+1) {
+			if a.isCalleValueTainted(edge, callee, call, callerFn, visited, calleeVisited, depth+1) {
 				return true
 			}
 		}
@@ -1336,30 +1350,30 @@ func (a *Analyzer) isCalleValueTainted(v ssa.Value, callee *ssa.Function, call *
 
 	// For BinOp, check both sides
 	if binop, ok := v.(*ssa.BinOp); ok {
-		return a.isCalleValueTainted(binop.X, callee, call, callerFn, visited, depth+1) ||
-			a.isCalleValueTainted(binop.Y, callee, call, callerFn, visited, depth+1)
+		return a.isCalleValueTainted(binop.X, callee, call, callerFn, visited, calleeVisited, depth+1) ||
+			a.isCalleValueTainted(binop.Y, callee, call, callerFn, visited, calleeVisited, depth+1)
 	}
 
 	// For Convert/ChangeType, trace through
 	if conv, ok := v.(*ssa.Convert); ok {
-		return a.isCalleValueTainted(conv.X, callee, call, callerFn, visited, depth+1)
+		return a.isCalleValueTainted(conv.X, callee, call, callerFn, visited, calleeVisited, depth+1)
 	}
 	if ct, ok := v.(*ssa.ChangeType); ok {
-		return a.isCalleValueTainted(ct.X, callee, call, callerFn, visited, depth+1)
+		return a.isCalleValueTainted(ct.X, callee, call, callerFn, visited, calleeVisited, depth+1)
 	}
 
 	// For FieldAddr on a callee parameter (e.g., accessing a field of an arg struct)
 	if fa, ok := v.(*ssa.FieldAddr); ok {
-		return a.isCalleValueTainted(fa.X, callee, call, callerFn, visited, depth+1)
+		return a.isCalleValueTainted(fa.X, callee, call, callerFn, visited, calleeVisited, depth+1)
 	}
 
 	// For UnOp (pointer deref), trace through
 	if unop, ok := v.(*ssa.UnOp); ok {
-		return a.isCalleValueTainted(unop.X, callee, call, callerFn, visited, depth+1)
+		return a.isCalleValueTainted(unop.X, callee, call, callerFn, visited, calleeVisited, depth+1)
 	}
 
-	// For other SSA values, fall back to the callee-local taint check
-	return a.isTainted(v, callee, visited, depth)
+	// Other values are not mapped to this call; isTainted in callee would follow every caller.
+	return false
 }
 
 // doTaintedArgsFlowToReturn checks if any tainted argument to an internal function
@@ -1456,6 +1470,12 @@ func (a *Analyzer) valueReachableFromParams(v ssa.Value, taintedParams map[*ssa.
 		}
 		return false
 	case *ssa.Call:
+		// A sanitizer breaks the chain inside the callee just as it does in
+		// the caller (see isTainted), so a helper that returns
+		// url.PathEscape(param) does not propagate taint to its result.
+		if a.isSanitizerCall(val) {
+			return false
+		}
 		// Check if any arg to this call comes from tainted params
 		for _, arg := range val.Call.Args {
 			if a.valueReachableFromParams(arg, taintedParams, visited, depth+1) {
