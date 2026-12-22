@@ -21,14 +21,7 @@ func (*IdenticalSwitchConditionsRule) Apply(file *lint.File, _ lint.Arguments) [
 	}
 
 	w := &lintIdenticalSwitchConditions{toPosition: file.ToPosition, onFailure: onFailure}
-	for _, decl := range file.AST.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
-		}
-
-		ast.Walk(w, fn.Body)
-	}
+	ast.Walk(w, file.AST)
 
 	return failures
 }
@@ -55,7 +48,11 @@ func (w *lintIdenticalSwitchConditions) Visit(node ast.Node) ast.Visitor {
 
 	hashes := map[string]int{} // map hash(condition code) -> condition line
 	for _, cc := range switchStmt.Body.List {
-		caseClause := cc.(*ast.CaseClause)
+		caseClause, ok := cc.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+
 		caseClauseLine := w.toPosition(caseClause.Pos()).Line
 		for _, expr := range caseClause.List {
 			hash := astutils.NodeHash(expr)
