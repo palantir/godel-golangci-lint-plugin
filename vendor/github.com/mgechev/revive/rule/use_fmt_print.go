@@ -52,6 +52,10 @@ func (w lintUseFmtPrint) Visit(node ast.Node) ast.Visitor {
 		return nil
 	}
 
+	if id.Obj != nil {
+		return nil // the identifier resolves to a declaration (parameter, variable, function...), it is not the built-in
+	}
+
 	name := id.Name
 	switch name {
 	case "print":
@@ -78,7 +82,7 @@ func (w lintUseFmtPrint) Visit(node ast.Node) ast.Visitor {
 }
 
 func (lintUseFmtPrint) callArgsAsStr(args []ast.Expr) string {
-	strs := []string{}
+	strs := make([]string, 0, len(args))
 	for _, expr := range args {
 		strs = append(strs, astutils.GoFmt(expr))
 	}
@@ -86,7 +90,7 @@ func (lintUseFmtPrint) callArgsAsStr(args []ast.Expr) string {
 	return strings.Join(strs, ", ")
 }
 
-func (*UseFmtPrintRule) analyzeRedefinitions(decls []ast.Decl) (redefinesPrint, redefinesPrintln bool) {
+func (*UseFmtPrintRule) analyzeRedefinitions(decls []ast.Decl) (redefinesPrint, redefinesPrintln bool) { //nolint:nonamedreturns // names are used for clarity
 	for _, decl := range decls {
 		fnDecl, ok := decl.(*ast.FuncDecl)
 		if !ok {
