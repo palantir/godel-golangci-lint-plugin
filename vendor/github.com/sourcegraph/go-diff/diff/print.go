@@ -93,9 +93,13 @@ func (p *printer) fileDiff(d *FileDiff) error {
 		}
 	}
 
-	// FileDiff is added/deleted file
-	// No further hunks printing needed
+	// Unresolved Git paths aren't POSIX "Only in" messages.
 	if d.NewName == "" {
+		for _, line := range d.Extended {
+			if strings.HasPrefix(line, gitExtendedHeaderDiff) {
+				return nil
+			}
+		}
 		_, err := fmt.Fprintf(p.w, onlyInMessage, filepath.Dir(d.OrigName), filepath.Base(d.OrigName))
 		return err
 	}
@@ -154,6 +158,9 @@ func appendFileName(line []byte, filename string) []byte {
 
 func (p *printer) hunks(hunks []*Hunk) error {
 	for _, hunk := range hunks {
+		if at := hunk.OrigNoNewlineAt; at < 0 || int(at) > len(hunk.Body) {
+			return fmt.Errorf("invalid OrigNoNewlineAt %d for hunk of length %d", at, len(hunk.Body))
+		}
 		// Equivalent to fmt.Sprintf(hunkHeader, ...) plus the section.
 		p.line = append(p.line[:0], "@@ -"...)
 		p.line = strconv.AppendInt(p.line, int64(hunk.OrigStartLine), 10)
