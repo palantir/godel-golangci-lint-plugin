@@ -38,18 +38,7 @@ func NewMultiFileDiffReaderOptions(r io.Reader, opts ParseOptions) *MultiFileDif
 
 // MultiFileDiffReader reads a multi-file unified diff.
 type MultiFileDiffReader struct {
-	line   int
-	offset int64
 	reader *lineReader
-
-	// TODO(sqs): line and offset tracking in multi-file diffs is broken; add tests and fix
-
-	// nextFileFirstLine is a line that was read by a HunksReader that
-	// was how it determined the hunk was complete. But to determine
-	// that, it needed to read the first line of the next file. We
-	// store nextFileFirstLine so we can "give the first line back" to
-	// the next file.
-	nextFileFirstLine []byte
 }
 
 // ReadFile reads the next file unified diff (including headers and
@@ -64,13 +53,7 @@ func (r *MultiFileDiffReader) ReadFile() (*FileDiff, error) {
 // headers and all hunks) from r, also returning any trailing content. If there
 // are no more files in the diff, it returns error io.EOF.
 func (r *MultiFileDiffReader) ReadFileWithTrailingContent() (*FileDiff, string, error) {
-	fr := &FileDiffReader{
-		line:           r.line,
-		offset:         r.offset,
-		reader:         r.reader,
-		fileHeaderLine: r.nextFileFirstLine,
-	}
-	r.nextFileFirstLine = nil
+	fr := &FileDiffReader{reader: r.reader}
 
 	fd, err := fr.ReadAllHeaders()
 	if err != nil {
@@ -92,7 +75,6 @@ func (r *MultiFileDiffReader) ReadFileWithTrailingContent() (*FileDiff, string, 
 			return nil, "", err
 
 		case OverflowError:
-			r.nextFileFirstLine = []byte(e)
 			return fd, "", nil
 
 		default:
@@ -106,38 +88,19 @@ func (r *MultiFileDiffReader) ReadFileWithTrailingContent() (*FileDiff, string, 
 		return fd, "", nil
 	}
 
-	// Before reading hunks, check to see if there are any. If there
-	// aren't any, and there's another file after this file in the
-	// diff, then the hunks reader will complain ErrNoHunkHeader. It's
-	// not easy for us to tell from that error alone if that was
-	// caused by the lack of any hunks, or a malformatted hunk, so we
-	// need to perform the check here.
-	hr := fr.HunksReader()
-	line, err := r.reader.readLine()
-	if err != nil && err != io.EOF {
+	// The next line may already belong to another file.
+	hasHunks, err := r.reader.hasPrefix(0, string(hunkPrefix))
+	if err != nil || !hasHunks {
 		return fd, "", err
 	}
-	line = bytes.TrimSuffix(line, []byte{'\n'})
-	if bytes.HasPrefix(line, hunkPrefix) {
-		hr.nextHunkHeaderLine = line
-		fd.Hunks, err = hr.ReadAllHunks()
-		r.line = fr.line
-		r.offset = fr.offset
-		if err != nil {
-			if e0, ok := err.(*ParseError); ok {
-				if e, ok := e0.Err.(*ErrBadHunkLine); ok {
-					// This just means we finished reading the hunks for the
-					// current file. See the ErrBadHunkLine doc for more info.
-					r.nextFileFirstLine = e.Line
-					return fd, "", nil
-				}
-			}
-			return nil, "", err
+	fd.Hunks, err = fr.HunksReader().ReadAllHunks()
+	if pe, ok := err.(*ParseError); ok {
+		if _, boundary := pe.Err.(*ErrBadHunkLine); boundary {
+			return fd, "", nil
 		}
-	} else {
-		// There weren't any hunks, so that line we peeked ahead at
-		// actually belongs to the next file. Put it back.
-		r.nextFileFirstLine = line
+	}
+	if err != nil {
+		return nil, "", err
 	}
 
 	return fd, "", nil
@@ -185,18 +148,7 @@ func NewFileDiffReaderOptions(r io.Reader, opts ParseOptions) *FileDiffReader {
 
 // FileDiffReader reads a unified file diff.
 type FileDiffReader struct {
-	line   int
-	offset int64
 	reader *lineReader
-
-	// fileHeaderLine is the first file header line, set by:
-	//
-	// (1) ReadExtendedHeaders if it encroaches on a file header line
-	//     (which it must to detect when extended headers are done); or
-	// (2) (*MultiFileDiffReader).ReadFile() if it encroaches on a
-	//     file header line while reading the previous file's hunks (in a
-	//     multi-file diff).
-	fileHeaderLine []byte
 }
 
 // Read reads a file unified diff, including headers and hunks, from r.
@@ -257,11 +209,7 @@ func (r *FileDiffReader) ReadAllHeaders() (*FileDiff, error) {
 // start where the file diff header ended (which means errors have the
 // correct position information).
 func (r *FileDiffReader) HunksReader() *HunksReader {
-	return &HunksReader{
-		line:   r.line,
-		offset: r.offset,
-		reader: r.reader,
-	}
+	return &HunksReader{reader: r.reader}
 }
 
 // ReadFileHeaders reads the unified file diff header (the lines that
@@ -269,11 +217,13 @@ func (r *FileDiffReader) HunksReader() *HunksReader {
 // timestamps). Or which starts with "Only in " with dir path and filename.
 // "Only in" message is supported in POSIX locale: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/diff.html#tag_20_34_10
 func (r *FileDiffReader) ReadFileHeaders() (origName, newName string, origTimestamp, newTimestamp *time.Time, err error) {
-	if r.fileHeaderLine != nil {
-		if isOnlyMessage, source, filename := parseOnlyInMessage(r.fileHeaderLine); isOnlyMessage {
-			return filepath.Join(string(source), string(filename)),
-				"", nil, nil, nil
-		}
+	line, err := r.reader.peek(0)
+	if err != nil && err != io.EOF {
+		return "", "", nil, nil, err
+	}
+	if only, source, filename := parseOnlyInMessage(line); only {
+		r.reader.consume()
+		return filepath.Join(string(source), string(filename)), "", nil, nil, nil
 	}
 	origName, origTimestamp, err = r.readOneFileHeader([]byte("--- "))
 	if err != nil {
@@ -292,7 +242,7 @@ func (r *FileDiffReader) ReadFileHeaders() (origName, newName string, origTimest
 // returned as they are.
 func unquoteFileName(name string) string {
 	if strings.HasPrefix(name, `"`) {
-		if unquoted, err := strconv.Unquote(name); err == nil {
+		if unquoted, rest, err := readQuotedFilename(name); err == nil && rest == "" {
 			return unquoted
 		}
 	}
@@ -302,27 +252,17 @@ func unquoteFileName(name string) string {
 // readOneFileHeader reads one of the file headers (prefix should be
 // either "+++ " or "--- ").
 func (r *FileDiffReader) readOneFileHeader(prefix []byte) (filename string, timestamp *time.Time, err error) {
-	var line []byte
-
-	if r.fileHeaderLine == nil {
-		var err error
-		line, err = r.reader.readLine()
-		if err == io.EOF {
-			return "", nil, &ParseError{r.line, r.offset, ErrNoFileHeader}
-		} else if err != nil {
-			return "", nil, err
-		}
-	} else {
-		line = r.fileHeaderLine
-		r.fileHeaderLine = nil
+	line, err := r.reader.readLine()
+	if err == io.EOF {
+		return "", nil, r.reader.parseError(ErrNoFileHeader)
+	} else if err != nil {
+		return "", nil, err
 	}
 
 	if !bytes.HasPrefix(line, prefix) {
-		return "", nil, &ParseError{r.line, r.offset, ErrBadFileHeader}
+		return "", nil, r.reader.parseError(ErrBadFileHeader)
 	}
 
-	r.offset += int64(len(line))
-	r.line++
 	line = line[len(prefix):]
 
 	// A tab ends the name, so spaces before it, such as the trailing space in
@@ -332,7 +272,8 @@ func (r *FileDiffReader) readOneFileHeader(prefix []byte) (filename string, time
 	if hasTab {
 		tsText = strings.TrimSpace(tsText)
 	} else {
-		filename = strings.TrimSpace(filename)
+		// Git can emit Unicode whitespace literally with core.quotePath=false.
+		filename = strings.Trim(filename, " \r")
 	}
 	if tsText != "" {
 		var ts time.Time
@@ -365,43 +306,30 @@ func (e OverflowError) Error() string {
 // mode <mode>", "rename from <path>", etc.).
 func (r *FileDiffReader) ReadExtendedHeaders() ([]string, error) {
 	var xheaders []string
-	firstLine := true
+	sawGitDiff := false
 	for {
-		var line []byte
-		if r.fileHeaderLine == nil {
-			var err error
-			line, err = r.reader.readLine()
-			if err == io.EOF {
-				return xheaders, &ParseError{r.line, r.offset, ErrExtendedHeadersEOF}
-			} else if err != nil {
-				return xheaders, err
-			}
-		} else {
-			line = r.fileHeaderLine
-			r.fileHeaderLine = nil
+		line, err := r.reader.peek(0)
+		if err == io.EOF {
+			return xheaders, r.reader.parseError(ErrExtendedHeadersEOF)
+		} else if err != nil {
+			return xheaders, err
 		}
 
-		if bytes.HasPrefix(line, []byte(gitExtendedHeaderDiff)) {
-			if firstLine {
-				firstLine = false
-			} else {
-				return xheaders, OverflowError(line)
-			}
+		isGitDiff := bytes.HasPrefix(line, []byte(gitExtendedHeaderDiff))
+		if sawGitDiff && (isGitDiff || bytes.HasPrefix(line, []byte("commit "))) {
+			return xheaders, OverflowError(line)
 		}
-		if bytes.HasPrefix(line, []byte("--- ")) {
-			// We've reached the file header.
-			r.fileHeaderLine = line // pass to readOneFileHeader (see fileHeaderLine field doc)
+		// Leave the format-patch footer for ReadFileWithTrailingContent, but
+		// don't turn an incomplete header block into a file just because it ends.
+		if sawGitDiff && isSignature(line) && handleEmpty(&FileDiff{Extended: xheaders}) {
+			return xheaders, OverflowError(line)
+		}
+		sawGitDiff = sawGitDiff || isGitDiff
+		if only, _, _ := parseOnlyInMessage(line); only || bytes.HasPrefix(line, []byte("--- ")) {
 			return xheaders, nil
 		}
 
-		// Reached message that file is added/deleted
-		if isOnlyInMessage, _, _ := parseOnlyInMessage(line); isOnlyInMessage {
-			r.fileHeaderLine = line // pass to readOneFileHeader (see fileHeaderLine field doc)
-			return xheaders, nil
-		}
-
-		r.line++
-		r.offset += int64(len(line))
+		r.reader.consume()
 		xheaders = append(xheaders, string(line))
 	}
 }
@@ -413,139 +341,87 @@ func readQuotedFilename(text string) (value string, remainder string, err error)
 		return "", "", fmt.Errorf(`string must start with a '"': %s`, text)
 	}
 
-	// The end quote is the first quote NOT preceeded by an uneven number of backslashes.
-	numberOfBackslashes := 0
-	for i, c := range text {
-		if c == '"' && i > 0 && numberOfBackslashes%2 == 0 {
-			value, err = strconv.Unquote(text[:i+1])
-			remainder = text[i+1:]
-			return
-		} else if c == '\\' {
-			numberOfBackslashes++
-		} else {
-			numberOfBackslashes = 0
-		}
-	}
-	return "", "", fmt.Errorf(`end of string found while searching for '"': %s`, text)
-}
-
-// parseDiffGitArgs extracts the two filenames from a 'diff --git' line.
-// Returns false on syntax error, true if syntax is valid. Even with a
-// valid syntax, it may be impossible to extract filenames; if so, the
-// function returns ("", "", true).
-func parseDiffGitArgs(diffArgs string) (string, string, bool) {
-	diffArgs = strings.TrimSuffix(diffArgs, "\r")
-	length := len(diffArgs)
-	if length < 3 {
-		return "", "", false
-	}
-
-	if diffArgs[0] != '"' && diffArgs[length-1] != '"' {
-		// Both filenames are unquoted.
-		firstSpace := strings.IndexByte(diffArgs, ' ')
-		if firstSpace <= 0 || firstSpace == length-1 {
-			return "", "", false
-		}
-
-		secondSpace := strings.IndexByte(diffArgs[firstSpace+1:], ' ')
-		if secondSpace == -1 {
-			if diffArgs[firstSpace+1] == '"' {
-				// The second filename begins with '"', but doesn't end with one.
-				return "", "", false
+	// Git paths are byte strings. Decode only escapes: strconv.Unquote would
+	// replace literal invalid UTF-8 emitted with core.quotePath=false.
+	var name strings.Builder
+	for text = text[1:]; len(text) > 0; {
+		switch text[0] {
+		case '"':
+			return name.String(), text[1:], nil
+		case '\n':
+			return "", "", strconv.ErrSyntax
+		case '\\':
+			c, multibyte, rest, err := strconv.UnquoteChar(text, '"')
+			if err != nil {
+				return "", "", err
 			}
-			return diffArgs[:firstSpace], diffArgs[firstSpace+1:], true
-		}
-
-		// One or both filenames contain a space, but the names are
-		// unquoted. Here, the 'diff --git' syntax is ambiguous, and
-		// we have to obtain the filenames elsewhere (e.g. from the
-		// hunk headers or extended headers). HOWEVER, if the file
-		// is newly created and empty, there IS no other place to
-		// find the filename. In this case, the two filenames are
-		// identical (except for the leading 'a/' prefix), and we have
-		// to handle that case here.
-		first := diffArgs[:length/2]
-		second := diffArgs[length/2+1:]
-
-		// If the two strings could be equal, based on length, proceed.
-		if length%2 == 1 {
-			// If the name minus the a/ b/ prefixes is equal, proceed.
-			if len(first) >= 3 && first[1] == '/' && first[1:] == second[1:] {
-				return first, second, true
+			if multibyte {
+				name.WriteRune(c)
+			} else {
+				name.WriteByte(byte(c))
 			}
-			// If the names don't have the a/ and b/ prefixes and they're equal, proceed.
-			if !(strings.HasPrefix(first, "a/") && strings.HasPrefix(second, "b/")) && first == second {
-				return first, second, true
-			}
+			text = rest
+		default:
+			name.WriteByte(text[0])
+			text = text[1:]
 		}
-
-		// The syntax is (unfortunately) valid, but we could not extract
-		// the filenames.
-		return "", "", true
 	}
-
-	if diffArgs[0] == '"' {
-		first, remainder, err := readQuotedFilename(diffArgs)
-		if err != nil || len(remainder) < 2 || remainder[0] != ' ' {
-			return "", "", false
-		}
-		if remainder[1] == '"' {
-			second, remainder, err := readQuotedFilename(remainder[1:])
-			if remainder != "" || err != nil {
-				return "", "", false
-			}
-			return first, second, true
-		}
-		return first, remainder[1:], true
-	}
-
-	// In this case, second argument MUST be quoted (or it's a syntax error)
-	i := strings.IndexByte(diffArgs, '"')
-	if i == -1 || i+2 >= length || diffArgs[i-1] != ' ' {
-		return "", "", false
-	}
-
-	second, remainder, err := readQuotedFilename(diffArgs[i:])
-	if remainder != "" || err != nil {
-		return "", "", false
-	}
-	return diffArgs[:i-1], second, true
+	return "", "", strconv.ErrSyntax
 }
 
 // handleEmpty detects when FileDiff was an empty diff and will not have any hunks
 // that follow. It updates fd fields from the parsed extended headers.
 func handleEmpty(fd *FileDiff) (wasEmpty bool) {
-	lineCount := len(fd.Extended)
 	headers, ok := parseGitExtendedHeaders(fd.Extended)
 	if !ok {
 		return false
 	}
 
-	isCopy := (lineCount == 4 && headers.hasPairAt(2, gitCopyHeaderPair)) ||
-		(lineCount == 6 && headers.hasPairAt(2, gitCopyHeaderPair) && headers.hasKind(5, gitExtendedHeaderBinaryFiles)) ||
-		(lineCount == 6 && headers.hasPairAt(1, gitModeHeaderPair) && headers.hasPairAt(4, gitCopyHeaderPair))
+	// Consume Git's header groups in order. Leave separators in Extended so
+	// printing preserves the blank lines between commits.
+	rest := headers[1:]
+	for len(rest) > 0 && isBlankHeader(rest[len(rest)-1].raw) {
+		rest = rest[:len(rest)-1]
+	}
+	isNewFile := rest.hasKind(0, gitExtendedHeaderNewFileMode)
+	isDeletedFile := rest.hasKind(0, gitExtendedHeaderDeletedFileMode)
+	metadataOnly := false
+	if isNewFile || isDeletedFile {
+		rest = rest[1:]
+	} else if rest.hasPairAt(0, gitModeHeaderPair) {
+		metadataOnly = true
+		rest = rest[2:]
+	}
 
-	isRename := (lineCount == 4 && headers.hasPairAt(2, gitRenameHeaderPair)) ||
-		(lineCount == 5 && headers.hasPairAt(2, gitRenameHeaderPair) && headers.hasKind(4, gitExtendedHeaderBinaryFiles)) ||
-		(lineCount == 6 && headers.hasPairAt(2, gitRenameHeaderPair) && headers.hasKind(5, gitExtendedHeaderBinaryFiles)) ||
-		(lineCount == 6 && headers.hasPairAt(1, gitModeHeaderPair) && headers.hasPairAt(4, gitRenameHeaderPair))
+	if rest.hasKind(0, gitExtendedHeaderSimilarity) {
+		if !rest.hasPairAt(1, gitRenameHeaderPair) && !rest.hasPairAt(1, gitCopyHeaderPair) {
+			return false
+		}
+		metadataOnly = true
+		rest = rest[3:]
+	} else if rest.hasKind(0, gitExtendedHeaderDissimilarity) {
+		metadataOnly = false
+		rest = rest[1:]
+	}
 
-	isDeletedFile := (lineCount == 3 || lineCount == 4 && headers.hasKind(3, gitExtendedHeaderBinaryFiles) || lineCount > 4 && headers.hasKind(3, gitExtendedHeaderBinaryPatch)) &&
-		headers.hasKind(1, gitExtendedHeaderDeletedFileMode)
-
-	isNewFile := (lineCount == 3 || lineCount == 4 && headers.hasKind(3, gitExtendedHeaderBinaryFiles) || lineCount > 4 && headers.hasKind(3, gitExtendedHeaderBinaryPatch)) &&
-		headers.hasKind(1, gitExtendedHeaderNewFileMode)
-
-	isModeChange := lineCount == 3 && headers.hasPairAt(1, gitModeHeaderPair)
-
-	isBinaryPatch := lineCount == 3 && headers.hasKind(2, gitExtendedHeaderBinaryFiles) || lineCount > 3 && headers.hasKind(2, gitExtendedHeaderBinaryPatch)
-
-	if !isModeChange && !isCopy && !isRename && !isBinaryPatch && !isNewFile && !isDeletedFile {
+	if rest.hasKind(0, gitExtendedHeaderIndex) {
+		// Only an empty addition or deletion can end at the index line.
+		metadataOnly = isNewFile || isDeletedFile
+		rest = rest[1:]
+	}
+	if len(rest) == 0 {
+		if !metadataOnly {
+			return false
+		}
+	} else if !rest.hasBinaryChange() {
 		return false
 	}
 
-	var success bool
-	fd.OrigName, fd.NewName, success = parseDiffGitArgs(headers[0].value())
+	first, second, valid := splitDiffGitArgs(headers[0].value(), headers, "", "")
+	if !valid {
+		return false
+	}
+	fd.OrigName, fd.NewName = first.name, second.name
 	if isNewFile {
 		fd.OrigName = "/dev/null"
 	}
@@ -553,54 +429,7 @@ func handleEmpty(fd *FileDiff) (wasEmpty bool) {
 	if isDeletedFile {
 		fd.NewName = "/dev/null"
 	}
-
-	// For ambiguous 'diff --git' lines, try to reconstruct filenames using extended headers.
-	if success && (isCopy || isRename) && fd.OrigName == "" && fd.NewName == "" {
-		diffArgs := headers[0].value()
-
-		// With --no-prefix, the from/to names already match the entire
-		// argument list. Check this before assuming a two-byte prefix.
-		pair := gitRenameHeaderPair
-		if isCopy {
-			pair = gitCopyHeaderPair
-		}
-		if from, to, ok := headers.pairIndices(pair); ok {
-			orig := strings.TrimSuffix(headers[from].value(), "\r")
-			next := strings.TrimSuffix(headers[to].value(), "\r")
-			if strings.TrimSuffix(diffArgs, "\r") == orig+" "+next {
-				fd.OrigName, fd.NewName = orig, next
-				return true
-			}
-		}
-
-		tryReconstruct := func(header gitExtendedHeader, whichFile int, result *string) {
-			rawFilename := header.value()
-			rawFilename = strings.TrimSuffix(rawFilename, "\r")
-
-			// extract the filename prefix (e.g. "a/") from the 'diff --git' line.
-			var prefixLetterIndex int
-			if whichFile == 1 {
-				prefixLetterIndex = 0
-			} else if whichFile == 2 {
-				prefixLetterIndex = len(diffArgs) - len(rawFilename) - 2
-			}
-			if prefixLetterIndex < 0 || diffArgs[prefixLetterIndex+1] != '/' {
-				return
-			}
-
-			*result = diffArgs[prefixLetterIndex:prefixLetterIndex+2] + rawFilename
-		}
-
-		for _, header := range headers {
-			switch header.kind {
-			case gitExtendedHeaderCopyFrom, gitExtendedHeaderRenameFrom:
-				tryReconstruct(header, 1, &fd.OrigName)
-			case gitExtendedHeaderCopyTo, gitExtendedHeaderRenameTo:
-				tryReconstruct(header, 2, &fd.NewName)
-			}
-		}
-	}
-	return success
+	return true
 }
 
 var (
@@ -651,46 +480,52 @@ func NewHunksReaderOptions(r io.Reader, opts ParseOptions) *HunksReader {
 
 // A HunksReader reads hunks from a unified diff.
 type HunksReader struct {
-	line   int
-	offset int64
 	hunk   *Hunk
 	reader *lineReader
+}
 
-	nextHunkHeaderLine []byte
+func isSignature(line []byte) bool {
+	return bytes.Equal(bytes.TrimSuffix(line, []byte("\r")), []byte("-- "))
+}
+
+// A signature or ---/+++/@@ sequence can be hunk data until both ranges end.
+func (r *HunksReader) atFileBoundary(line []byte, complete bool) (bool, error) {
+	if len(line) > 0 && !linePrefix(line[0]) {
+		return true, nil
+	}
+	if !complete {
+		return false, nil
+	}
+	if !bytes.HasPrefix(line, []byte("---")) {
+		return isSignature(line), nil
+	}
+	if ok, err := r.reader.hasPrefix(1, "+++"); !ok || err != nil {
+		return false, err
+	}
+	return r.reader.hasPrefix(2, string(hunkPrefix))
 }
 
 // ReadHunk reads one hunk from r. If there are no more hunks, it
 // returns error io.EOF.
 func (r *HunksReader) ReadHunk() (*Hunk, error) {
 	r.hunk = nil
-	lastLineFromOrig := true
+	var lastPrefix byte
 	var origLinesRead, newLinesRead int32
-	var line []byte
-	var err error
+	var blankLines int // read after both ranges were complete
 	for {
-		if r.nextHunkHeaderLine != nil {
-			// Use stored hunk header line that was scanned in at the
-			// completion of the previous hunk's ReadHunk.
-			line = r.nextHunkHeaderLine
-			r.nextHunkHeaderLine = nil
-		} else {
-			line, err = r.reader.readLine()
-			if err != nil {
-				if err == io.EOF && r.hunk != nil {
-					return r.hunk, nil
-				}
-				return nil, err
-			}
+		line, err := r.reader.peek(0)
+		if err == io.EOF && r.hunk != nil {
+			return r.hunk, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 
-		// Record position.
-		r.line++
-		r.offset += int64(len(line))
-
 		if r.hunk == nil {
+			r.reader.consume()
 			// Check for presence of hunk header.
 			if !bytes.HasPrefix(line, hunkPrefix) {
-				return nil, &ParseError{r.line, r.offset, ErrNoHunkHeader}
+				return nil, r.reader.parseError(ErrNoHunkHeader)
 			}
 
 			// Parse hunk header.
@@ -701,91 +536,66 @@ func (r *HunksReader) ReadHunk() (*Hunk, error) {
 			}
 			header, section, err := normalizeHeader(string(line))
 			if err != nil {
-				return nil, &ParseError{r.line, r.offset, err}
+				return nil, r.reader.parseError(err)
 			}
 			n, err := fmt.Sscanf(header, hunkHeader, items...)
 			if err != nil {
-				return nil, err
+				return nil, r.reader.parseError(err)
 			}
 			if n < len(items) {
-				return nil, &ParseError{r.line, r.offset, &ErrBadHunkHeader{header: string(line)}}
+				return nil, r.reader.parseError(&ErrBadHunkHeader{header: string(line)})
 			}
 
 			r.hunk.Section = section
 		} else {
-			// Read hunk body line.
-
-			complete := origLinesRead >= r.hunk.OrigLines && newLinesRead >= r.hunk.NewLines
-			// The signature separator in git format-patch output is also a
-			// valid deletion of "- " while the hunk is still in progress.
-			if complete && bytes.Equal(bytes.TrimSuffix(line, []byte("\r")), []byte("-- ")) {
-				return r.hunk, &ParseError{r.line, r.offset, &ErrBadHunkLine{Line: line}}
-			}
-
-			// Once both ranges are complete, a ---/+++ pair followed by a hunk
-			// header can start another file. Before then, the pair can be data.
-			if complete && bytes.HasPrefix(line, []byte("---")) {
-				ok, err := r.reader.nextLineStartsWith("+++")
-				if err != nil {
-					return r.hunk, err
-				}
-				if ok {
-					ok2, _ := r.reader.nextNextLineStartsWith(string(hunkPrefix))
-					if ok2 {
-						return r.hunk, &ParseError{r.line, r.offset, &ErrBadHunkLine{Line: line}}
-					}
-				}
-			}
-
-			// If the line starts with the hunk prefix, this hunk is complete.
 			if bytes.HasPrefix(line, hunkPrefix) {
-				// But we've already read in the next hunk's
-				// header, so we need to be sure that the next call to
-				// ReadHunk starts with that header.
-				r.nextHunkHeaderLine = line
-
-				// Rewind position.
-				r.line--
-				r.offset -= int64(len(line))
-
 				return r.hunk, nil
 			}
-
-			if len(line) >= 1 && !linePrefix(line[0]) {
-				// Bad hunk header line. If we're reading a multi-file
-				// diff, this may be the end of the current
-				// file. Return a "rich" error that lets our caller
-				// handle that case.
-				return r.hunk, &ParseError{r.line, r.offset, &ErrBadHunkLine{Line: line}}
+			complete := origLinesRead >= r.hunk.OrigLines && newLinesRead >= r.hunk.NewLines
+			boundary, err := r.atFileBoundary(line, complete)
+			if err != nil {
+				return r.hunk, err
 			}
+			if boundary {
+				return r.hunk, &ParseError{r.reader.line + 1, r.reader.offset, &ErrBadHunkLine{Line: line}}
+			}
+			r.reader.consume()
 			if bytes.Equal(bytes.TrimSuffix(line, []byte("\r")), []byte(noNewlineMessage)) {
-				if lastLineFromOrig {
-					// Retain the newline in the body (otherwise the
-					// diff line would be like "-a+b", where "+b" is
-					// the the next line of the new file, which is not
-					// validly formatted) but record that the orig had
-					// no newline.
+				switch lastPrefix {
+				case '-':
+					// Keep the separator between the old and new lines.
 					r.hunk.OrigNoNewlineAt = int32(len(r.hunk.Body))
-				} else {
-					// Remove previous line's newline.
-					if len(r.hunk.Body) != 0 {
-						r.hunk.Body = r.hunk.Body[:len(r.hunk.Body)-1]
-					}
+				case '+', ' ':
+					r.hunk.Body = r.hunk.Body[:len(r.hunk.Body)-1]
+				default:
+					return nil, r.reader.parseError(errors.New("misplaced no-newline marker"))
 				}
+				lastPrefix = 0
 				continue
 			}
 
+			lastPrefix = 0
 			if len(line) > 0 {
-				lastLineFromOrig = line[0] == '-'
+				lastPrefix = line[0]
 			}
+			// A blank line after both ranges are complete can be the separator
+			// between commits in git log -p. Keep it only if more of the hunk follows.
+			if complete && len(line) == 0 {
+				blankLines++
+				continue
+			}
+			for ; blankLines > 0; blankLines-- {
+				r.hunk.Body = append(r.hunk.Body, '\n')
+			}
+
 			// An empty line may be context whose leading space was stripped.
-			switch {
-			case len(line) == 0 || line[0] == ' ':
+			switch lastPrefix {
+			case 0, ' ':
 				origLinesRead++
 				newLinesRead++
-			case line[0] == '-':
+			case '-':
 				origLinesRead++
-			case line[0] == '+':
+			case '+':
 				newLinesRead++
 			}
 
@@ -855,17 +665,17 @@ func normalizeHeader(header string) (string, string, error) {
 // reported.
 func (r *HunksReader) ReadAllHunks() ([]*Hunk, error) {
 	var hunks []*Hunk
-	linesRead := int32(0)
+	start := r.reader.line
 	for {
+		// Separators and no-newline markers count even when omitted from Body.
+		position := r.reader.line - start + 1
 		hunk, err := r.ReadHunk()
 		if err == io.EOF {
 			return hunks, nil
 		}
 		if hunk != nil {
-			linesRead++ // account for the hunk header line
-			hunk.StartPosition = linesRead
+			hunk.StartPosition = int32(position)
 			hunks = append(hunks, hunk)
-			linesRead += int32(bytes.Count(hunk.Body, []byte{'\n'}))
 		}
 		if err != nil {
 			return hunks, err
