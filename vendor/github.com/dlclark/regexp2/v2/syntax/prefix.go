@@ -168,7 +168,7 @@ func (s *regexFcd) calculateFC(nt NodeType, node *RegexNode, CurIndex int) {
 	}
 
 	switch nt {
-	case NtConcatenate | BeforeChild, NtAlternate | BeforeChild, NtBackRefCond | BeforeChild, NtLoop | BeforeChild, NtLazyloop | BeforeChild:
+	case NtConcatenate | BeforeChild, NtAlternate | BeforeChild, NtBackRefCond | BeforeChild, NtLoop | BeforeChild, NtLazyloop | BeforeChild, NtNestedloop | BeforeChild:
 
 	case NtExprCond | BeforeChild:
 		if CurIndex == 0 {
@@ -207,7 +207,7 @@ func (s *regexFcd) calculateFC(nt NodeType, node *RegexNode, CurIndex int) {
 			s.failed = !cumul.addFC(*child, false)
 		}
 
-	case NtLoop | AfterChild, NtLazyloop | AfterChild:
+	case NtLoop | AfterChild, NtLazyloop | AfterChild, NtNestedloop | AfterChild:
 		if node.M == 0 {
 			fc := s.topFC()
 			fc.nullable = true
@@ -274,7 +274,7 @@ func newRegexFc(ch rune, not, nullable, caseInsensitive bool) regexFc {
 		if ch > 0 {
 			r.cc.addRange('\x00', ch-1)
 		}
-		if ch < 0xFFFF {
+		if ch < utf8.MaxRune {
 			r.cc.addRange(ch+1, utf8.MaxRune)
 		}
 	} else {
@@ -661,7 +661,7 @@ func (b *BmPrefix) Scan(text []rune, index, beglimit, endlimit int) int {
 		if chTest != chMatch {
 			if uint32(chTest) < 128 {
 				advance = b.negativeASCII[chTest]
-			} else if uint32(chTest) < 0xffff && len(b.negativeUnicode) > 0 {
+			} else if uint32(chTest) <= 0xffff && len(b.negativeUnicode) > 0 {
 				unicodeLookup = b.negativeUnicode[chTest>>8]
 				if len(unicodeLookup) > 0 {
 					advance = unicodeLookup[chTest&0xFF]
@@ -699,7 +699,7 @@ func (b *BmPrefix) Scan(text []rune, index, beglimit, endlimit int) int {
 					advance = b.positive[match]
 					if uint32(chTest) < 128 {
 						test2 = (match - startmatch) + b.negativeASCII[chTest]
-					} else if uint32(chTest) < 0xffff && len(b.negativeUnicode) > 0 {
+					} else if uint32(chTest) <= 0xffff && len(b.negativeUnicode) > 0 {
 						unicodeLookup = b.negativeUnicode[chTest>>8]
 						if len(unicodeLookup) > 0 {
 							test2 = (match - startmatch) + unicodeLookup[chTest&0xFF]
