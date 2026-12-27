@@ -1,4 +1,4 @@
-.PHONY: clean lint test build
+.PHONY: clean lint test build corpus
 
 default: clean lint test build
 
@@ -10,7 +10,10 @@ build:
 
 test: clean
 	go test -race -coverprofile=coverage.txt .
+	go test -race ./cmd/...
 
 lint:
 	golangci-lint run
 
+corpus:
+	@./scripts/corpus-diff.sh $(BASE)
