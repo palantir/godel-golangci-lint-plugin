@@ -102,7 +102,7 @@ const (
 
 	NtNothing     NodeType = 22 //          []
 	NtEmpty       NodeType = 23 //          ()
-	NtAlternate   NodeType = 24 //          a|b
+	NtAlternate   NodeType = 24 // depth    a|b
 	NtConcatenate NodeType = 25 //          ab
 	NtLoop        NodeType = 26 // m,x      * + ? {,}
 	NtLazyloop    NodeType = 27 // m,x      *? +? ?? {,}?
@@ -871,7 +871,7 @@ func (n *RegexNode) makeLoopAtomic() {
 			// If this is now a One repeater with a small enough length,
 			// make it a Multi instead, as they're better optimized down the line.
 			n.T = NtMulti
-			n.Str = []rune(strings.Repeat(string(n.Ch), n.N))
+			n.Str = slices.Repeat([]rune{n.Ch}, n.N)
 			n.Ch = 0x0
 			n.M = 0
 			n.N = 0
@@ -1192,6 +1192,11 @@ func (n *RegexNode) canBeMadeAtomic(subsequent *RegexNode, iterateNullableSubseq
 	}
 }
 
+// Even a flat alternation can recursively create new alternations as common
+// prefixes are factored out. Track the depth in the alternation's M operand
+// so reducing the same node again (e.g. inside an atomic group) keeps the limit.
+const maxPrefixExtractionDepth = 512
+
 // Basic optimization. Single-letter alternations can be replaced
 // by faster set specifications, and nested alternations with no
 // intervening operators can be flattened:
@@ -1208,14 +1213,14 @@ func (n *RegexNode) reduceAlternation() *RegexNode {
 	n.reduceSingleLetterAndNestedAlternations()
 
 	node := n.replaceNodeIfUnnecessary()
-	if node.T == NtAlternate {
+	if node.T == NtAlternate && node.M < maxPrefixExtractionDepth {
 		node = node.extractCommonPrefixText()
 		if node.T == NtAlternate {
 			node = node.extractCommonPrefixOneNotoneSet()
-			if node.T == NtAlternate {
-				node = node.removeRedundantEmptiesAndNothings()
-			}
 		}
+	}
+	if node.T == NtAlternate {
+		node = node.removeRedundantEmptiesAndNothings()
 	}
 	return node
 }
@@ -1309,7 +1314,7 @@ func (n *RegexNode) extractCommonPrefixText() *RegexNode {
 			prefix = &RegexNode{T: NtMulti, Options: startingNodeOptions, Str: slices.Clone(startingSpan)}
 		}
 
-		newAlternate := &RegexNode{T: NtAlternate, Options: startingNodeOptions}
+		newAlternate := newRegexNodeM(NtAlternate, startingNodeOptions, n.M+1)
 		for i := startingIndex; i < endingIndex; i++ {
 			branch := n.Children[i]
 			if branch.T == NtConcatenate {
@@ -1391,7 +1396,7 @@ func (n *RegexNode) extractCommonPrefixOneNotoneSet() *RegexNode {
 		}
 
 		// Remove the prefix node from every branch, adding it to a new alternation
-		newAlternate := &RegexNode{T: NtAlternate, Options: n.Options}
+		newAlternate := newRegexNodeM(NtAlternate, n.Options, n.M+1)
 		for i := startingIndex; i < endingIndex; i++ {
 			n.Children[i].Children = slices.Delete(n.Children[i].Children, 0, 1)
 			newAlternate.addChild(n.Children[i])
@@ -2027,7 +2032,7 @@ func (n *RegexNode) makeQuantifier(lazy bool, min, max int) *RegexNode {
 		// processing. The counts used here in real-world expressions are invariably small (e.g. 4),
 		// but we set an upper bound just to avoid creating really large strings.
 		n.T = NtMulti
-		n.Str = []rune(strings.Repeat(string(n.Ch), max))
+		n.Str = slices.Repeat([]rune{n.Ch}, max)
 		n.Ch = 0
 		return n
 	}
