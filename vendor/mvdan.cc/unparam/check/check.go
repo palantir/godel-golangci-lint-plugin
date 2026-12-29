@@ -46,8 +46,8 @@ func UnusedParams(tests, exported, debug bool, args ...string) ([]string, error)
 }
 
 // Checker finds unused parameters in a program. You probably want to use
-// UnusedParams instead, unless you want to use a *loader.Program and
-// *ssa.Program directly.
+// [UnusedParams] or [Analyzer] instead, unless you want to supply the
+// packages and SSA program directly.
 type Checker struct {
 	pkgs []*packages.Package
 	prog *ssa.Program
@@ -153,6 +153,8 @@ func (c *Checker) Packages(pkgs []*packages.Package) {
 }
 
 // ProgramSSA supplies Checker with the needed *ssa.Program.
+// Do not use one from the buildssa analyzer, as it cuts a func body short
+// after a call which never returns, which leads to wrong reports.
 func (c *Checker) ProgramSSA(prog *ssa.Program) {
 	c.prog = prog
 }
@@ -606,6 +608,10 @@ func (c *Checker) checkFunc(fn *ssa.Function, pkg *packages.Package) {
 		c.debug("  skip - go:linkname directive\n")
 		return
 	}
+	if c.testFunc(fn) {
+		c.debug("  skip - func run by go test\n")
+		return
+	}
 	if recv := fn.Signature.Recv(); recv != nil {
 		named := findNamed(recv.Type())
 		if slices.Contains(c.typesImplementing[named], fn.Name()) {
@@ -958,38 +964,23 @@ func dummyImpl(blk *ssa.BasicBlock) bool {
 // used, for example, to find if a function has many implementations.
 //
 // Since this function parses all of the package's Go source files on disk, its
-// results are cached.
+// results are cached. The ignored files of an analysis pass cannot be used
+// instead, as external test packages have none, and neither do some drivers.
 func (c *Checker) declCounts(pkgDir, pkgName string) map[string]int {
 	key := pkgDir + ":" + pkgName
 	if m, ok := c.cachedDeclCounts[key]; ok {
 		return m
 	}
-	fset := token.NewFileSet()
-	pkgs, err := parser.ParseDir(fset, pkgDir, nil, parser.SkipObjectResolution)
-	if err != nil {
-		// Don't panic or error here. In some part of the go/* libraries
-		// stack, we sometimes end up with a package directory that is
-		// wrong. That's not our fault, and we can't simply break the
-		// tool until we fix the underlying issue.
-		println(err.Error())
-		c.cachedDeclCounts[key] = nil
-		return nil
-	}
-	if len(pkgs) == 0 {
-		// TODO: investigate why this started happening after switching
-		// to go/packages
-		return nil
-	}
-	pkg := pkgs[pkgName]
+	// Some files may fail to parse, such as templates; use the rest.
+	pkgs, _ := parser.ParseDir(token.NewFileSet(), pkgDir, nil, parser.SkipObjectResolution)
 	count := make(map[string]int)
-	for _, file := range pkg.Files {
-		for _, decl := range file.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
+	if pkg := pkgs[pkgName]; pkg != nil {
+		for _, file := range pkg.Files {
+			for _, decl := range file.Decls {
+				if fd, ok := decl.(*ast.FuncDecl); ok {
+					count[recvPrefix(fd.Recv)+fd.Name.Name]++
+				}
 			}
-			name := recvPrefix(fd.Recv) + fd.Name.Name
-			count[name]++
 		}
 	}
 	c.cachedDeclCounts[key] = count
@@ -1040,7 +1031,8 @@ func (c *Checker) multipleImpls(fn *ssa.Function) bool {
 	if fn.Parent() != nil { // nested func
 		return false
 	}
-	path := c.prog.Fset.Position(fn.Pos()).Filename
+	// A line directive may point at a file in another directory.
+	path := c.prog.Fset.PositionFor(fn.Pos(), false).Filename
 	count := c.declCounts(filepath.Dir(path), fn.Pkg.Pkg.Name())
 	name := fn.Name()
 	if recv := fn.Signature.Recv(); recv != nil {
@@ -1048,6 +1040,19 @@ func (c *Checker) multipleImpls(fn *ssa.Function) bool {
 		name = named.Obj().Name() + "." + name
 	}
 	return count[name] > 1
+}
+
+// rxTestFunc matches the func names which "go test" runs, such as TestFoo and
+// Test, but not Testfoo.
+var rxTestFunc = regexp.MustCompile(`^(Test|Benchmark|Fuzz)(\P{Ll}|$)`)
+
+// testFunc reports whether "go test" runs fn given its name, which then
+// requires it to have a specific signature.
+func (c *Checker) testFunc(fn *ssa.Function) bool {
+	// Ignore line directives, as "go test" does.
+	return fn.Parent() == nil && fn.Signature.Recv() == nil &&
+		rxTestFunc.MatchString(fn.Name()) &&
+		strings.HasSuffix(c.prog.Fset.PositionFor(fn.Pos(), false).Filename, "_test.go")
 }
 
 // paramArgs returns the arguments of a call to fn, excluding any receiver,
