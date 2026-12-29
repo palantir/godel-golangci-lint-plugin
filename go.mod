@@ -228,7 +228,7 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 	honnef.co/go/tools v0.8.2 // indirect
 	mvdan.cc/gofumpt v0.12.0 // indirect
-	mvdan.cc/unparam v0.0.0-20261224234733-4ebdee23352e // indirect
+	mvdan.cc/unparam v0.0.0-20261229132213-79af313b9d3c // indirect
 )
 
 tool github.com/golangci/golangci-lint/v2/cmd/golangci-lint
