@@ -69,14 +69,9 @@ type Checker struct {
 	// to the declaration, as that could be either a FuncDecl or FuncLit.
 	funcBodyByPos map[token.Pos]*ast.BlockStmt
 
-	// typesImplementing records the method names that each named type needs
-	// to typecheck properly, as they're required to implement interfaces.
-	typesImplementing map[*types.Named][]string
-
-	// linknamed records the funcs with a go:linkname directive in their
-	// doc comment, keyed by the position of the func's name, as their
-	// signatures cannot change.
-	linknamed map[token.Pos]bool
+	// signRequiredByPos is like signRequiredBy, but keyed by the position of
+	// the func's name, which all variants of a package under test share.
+	signRequiredByPos map[token.Pos]string
 
 	// localCallSites is a very simple form of a callgraph, only recording
 	// direct function calls within a single package.
@@ -212,8 +207,7 @@ func (c *Checker) Check() ([]Issue, error) {
 	c.cachedDeclCounts = make(map[string]map[string]int)
 	c.callByPos = make(map[token.Pos]*ast.CallExpr)
 	c.funcBodyByPos = make(map[token.Pos]*ast.BlockStmt)
-	c.typesImplementing = make(map[*types.Named][]string)
-	c.linknamed = make(map[token.Pos]bool)
+	c.signRequiredByPos = make(map[token.Pos]string)
 
 	wantPkg := make(map[*types.Package]*packages.Package)
 	genFiles := make(map[string]bool)
@@ -237,7 +231,7 @@ func (c *Checker) Check() ([]Issue, error) {
 					}
 					// var _ someIface = named
 					valTyp := pkg.TypesInfo.Types[node.Values[0]].Type
-					c.addImplementing(findNamed(valTyp), iface)
+					c.requireMethods(valTyp, iface)
 				case *ast.CallExpr:
 					c.callByPos[node.Lparen] = node
 				// ssa.Function.Pos returns the declaring
@@ -246,7 +240,7 @@ func (c *Checker) Check() ([]Issue, error) {
 				case *ast.FuncDecl:
 					c.funcBodyByPos[node.Name.Pos()] = node.Body
 					if linknameDoc(node.Doc) {
-						c.linknamed[node.Name.Pos()] = true
+						c.signRequiredByPos[node.Name.Pos()] = "go:linkname directive"
 					}
 				case *ast.FuncLit:
 					c.funcBodyByPos[node.Pos()] = node.Body
@@ -379,7 +373,7 @@ func (c *Checker) Check() ([]Issue, error) {
 				case *ssa.MakeInterface:
 					// someIface(named)
 					iface := instr.Type().Underlying().(*types.Interface)
-					c.addImplementing(findNamed(instr.X.Type()), iface)
+					c.requireMethods(instr.X.Type(), iface)
 
 					if fn := findFunction(freeVars, instr.X); fn != nil {
 						// emptyIface = fn
@@ -434,18 +428,86 @@ func (c *Checker) Check() ([]Issue, error) {
 	return c.issues, nil
 }
 
-func (c *Checker) addImplementing(named *types.Named, iface *types.Interface) {
-	if named == nil || iface == nil {
-		return
-	}
-	list := c.typesImplementing[named]
+// requireMethods records the methods that a type needs to implement an interface.
+// Methods promoted from an embedded field are resolved to where they are declared.
+func (c *Checker) requireMethods(typ types.Type, iface *types.Interface) {
 	for method := range iface.Methods() {
-		name := method.Name()
-		if !slices.Contains(list, name) {
-			list = append(list, name)
+		obj, _, _ := types.LookupFieldOrMethod(typ, true, method.Pkg(), method.Name())
+		if obj, ok := obj.(*types.Func); ok {
+			c.signRequiredByPos[obj.Pos()] = "interface implementation"
 		}
 	}
-	c.typesImplementing[named] = list
+}
+
+// stdMethods holds the methods which the standard library finds via reflection
+// or type assertions, so types often have them without their package declaring or
+// importing the interface. Methods using types from their package, like those in
+// [encoding/xml.Marshaler], can only be implemented by importing it.
+const stdMethods = `interface {
+	// encoding
+	MarshalText() ([]byte, error)
+	UnmarshalText([]byte) error
+	AppendText([]byte) ([]byte, error)
+	MarshalBinary() ([]byte, error)
+	UnmarshalBinary([]byte) error
+	AppendBinary([]byte) ([]byte, error)
+	// encoding/json
+	MarshalJSON() ([]byte, error)
+	UnmarshalJSON([]byte) error
+	// encoding/gob
+	GobEncode() ([]byte, error)
+	GobDecode([]byte) error
+	// database/sql
+	Scan(any) error
+	// errors, which does not declare types for these
+	Is(error) bool
+	As(any) bool
+}`
+
+// mayImplement reports whether a func is one of [stdMethods], or a method which
+// its receiver type needs to implement an interface that the package refers to
+// or that a direct import exports, even if we never see a conversion.
+func mayImplement(fn *ssa.Function, pkg *packages.Package) bool {
+	recv := fn.Signature.Recv()
+	if recv == nil {
+		return false
+	}
+	std, err := types.Eval(token.NewFileSet(), nil, token.NoPos, stdMethods)
+	if err != nil {
+		panic(err)
+	}
+	for method := range std.Type.(*types.Interface).Methods() {
+		if method.Name() == fn.Name() && types.Identical(method.Type(), fn.Signature) {
+			return true
+		}
+	}
+	typ := recv.Type()
+	if _, ok := types.Unalias(typ).(*types.Pointer); !ok {
+		typ = types.NewPointer(typ) // to include all methods
+	}
+	neededBy := func(ifaceTyp types.Type) bool {
+		iface, ok := ifaceTyp.Underlying().(*types.Interface)
+		if !ok {
+			return false
+		}
+		method, _, _ := types.LookupFieldOrMethod(iface, false, pkg.Types, fn.Name())
+		return method != nil && types.Implements(typ, iface)
+	}
+	for _, tv := range pkg.TypesInfo.Types {
+		if tv.IsType() && neededBy(tv.Type) {
+			return true
+		}
+	}
+	for _, imp := range pkg.Types.Imports() {
+		scope := imp.Scope()
+		for _, name := range scope.Names() {
+			obj, ok := scope.Lookup(name).(*types.TypeName)
+			if ok && obj.Exported() && neededBy(obj.Type()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func findNamed(typ types.Type) *types.Named {
@@ -572,8 +634,13 @@ func findFunction(freeVars map[ssa.Value]*ssa.Function, value ssa.Value) *ssa.Fu
 }
 
 // addIssue records a newly found unused parameter.
-func (c *Checker) addIssue(fn *ssa.Function, pos token.Pos, format string, args ...any) {
-	// Only scan for alternate implementations if we have something to report.
+func (c *Checker) addIssue(fn *ssa.Function, pkg *packages.Package, pos token.Pos, format string, args ...any) {
+	// Only scan for interfaces and alternate implementations if we have
+	// something to report.
+	if mayImplement(fn, pkg) {
+		c.debug("  skip - method may implement an interface\n")
+		return
+	}
 	if c.multipleImpls(fn) {
 		c.debug("  skip - multiple implementations via build tags\n")
 		return
@@ -604,20 +671,13 @@ func (c *Checker) checkFunc(fn *ssa.Function, pkg *packages.Package) {
 		c.debug("  skip - func signature required by %s\n", by)
 		return
 	}
-	if c.linknamed[fn.Pos()] {
-		c.debug("  skip - go:linkname directive\n")
+	if by := c.signRequiredByPos[fn.Pos()]; by != "" {
+		c.debug("  skip - func signature required by %s\n", by)
 		return
 	}
 	if c.testFunc(fn) {
 		c.debug("  skip - func run by go test\n")
 		return
-	}
-	if recv := fn.Signature.Recv(); recv != nil {
-		named := findNamed(recv.Type())
-		if slices.Contains(c.typesImplementing[named], fn.Name()) {
-			c.debug("  skip - method required to implement an interface\n")
-			return
-		}
 	}
 	paramsBy := c.paramsRequiredBy[fn]
 	resultsBy := c.resultsRequiredBy[fn]
@@ -663,7 +723,7 @@ func (c *Checker) checkFunc(fn *ssa.Function, pkg *packages.Package) {
 		}
 		res := results.At(i)
 		name := paramDesc(i, res)
-		c.addIssue(fn, res.Pos(), "result %s is always %s", name, constValueString(cnst))
+		c.addIssue(fn, pkg, res.Pos(), "result %s is always %s", name, constValueString(cnst))
 	}
 
 resLoop:
@@ -704,8 +764,12 @@ resLoop:
 		if count < 2 {
 			continue // require ignoring at least twice
 		}
+		if results.Len() == 1 && returnsCallEarly(c.funcBodyByPos[fn.Pos()], pkg.TypesInfo) {
+			c.debug("  skip - removing the result would split a return in two\n")
+			continue
+		}
 		name := paramDesc(i, res)
-		c.addIssue(fn, res.Pos(), "result %s is never used", name)
+		c.addIssue(fn, pkg, res.Pos(), "result %s is never used", name)
 	}
 
 	for i, par := range fn.Params {
@@ -734,8 +798,32 @@ resLoop:
 			c.debug("  skip - used somewhere in the func body\n")
 			continue
 		}
-		c.addIssue(fn, par.Pos(), "%s %s", par.Name(), reason)
+		c.addIssue(fn, pkg, par.Pos(), "%s %s", par.Name(), reason)
 	}
+}
+
+// returnsCallEarly reports whether a func body has a "return fn()" before its last
+// statement, which would likely be split into "fn()" and "return" without the result.
+// Conversions and builtins do not count, as they can usually be removed entirely.
+func returnsCallEarly(body *ast.BlockStmt, info *types.Info) bool {
+	last := body.List[len(body.List)-1]
+	found := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.FuncLit:
+			return false // its returns are not ours
+		case *ast.ReturnStmt:
+			if node == last || len(node.Results) != 1 {
+				break
+			}
+			call, ok := ast.Unparen(node.Results[0]).(*ast.CallExpr)
+			if ok && info.Types[call.Fun].IsValue() {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 // containsTypeParam reports whether computing the size of t requires knowing
