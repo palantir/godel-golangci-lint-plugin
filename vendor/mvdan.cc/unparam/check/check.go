@@ -857,7 +857,8 @@ func containsTypeParam(t types.Type) bool {
 //
 // This function is used to recommend that the parameter be replaced by a direct
 // use of the constant. To avoid false positives, the function will return false
-// if the number of inbound calls is too low.
+// if the number of inbound calls is too low, or if the constant is neither a
+// boolean nor the parameter's zero value; see [flagConst].
 func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.Parameter, pos int) string {
 	if len(callSites) < 4 {
 		// We can't possibly receive the same constant value enough
@@ -882,9 +883,10 @@ func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.
 		call := site.Common()
 		// Skip any receiver, which a call via a bound method value does not have.
 		args := call.Args[len(call.Args)-fn.Signature.Params().Len():]
-		cnst := constValue(args[pos])
-		if cnst == nil {
-			return "" // not a constant
+		// A constant in an interface is not the parameter's zero value.
+		cnst, _ := args[pos].(*ssa.Const)
+		if cnst == nil || !flagConst(cnst) {
+			return "" // not a constant we report
 		}
 		origArg := ""
 		origCall := c.callByPos[call.Pos()]
@@ -905,6 +907,22 @@ func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.
 		return fmt.Sprintf("%s (%s)", seenOrig, seenStr)
 	}
 	return seenStr
+}
+
+// flagConst reports whether a constant is a boolean or the zero value of its type.
+// Those tend to be options which no caller needs, whereas any other constant
+// is often the only value in use so far.
+func flagConst(cnst *ssa.Const) bool {
+	switch v := cnst.Value; {
+	case v == nil:
+		return true // nil
+	case v.Kind() == constant.Bool:
+		return true
+	case v.Kind() == constant.String:
+		return constant.StringVal(v) == ""
+	default:
+		return constant.Sign(v) == 0
+	}
 }
 
 // alwaysReceivedDerived is like [Checker.alwaysReceivedConst], but for a value
