@@ -1422,6 +1422,6 @@ mvdan.cc/gofumpt/internal/govendor/go/doc/comment
 mvdan.cc/gofumpt/internal/govendor/go/format
 mvdan.cc/gofumpt/internal/govendor/go/printer
 mvdan.cc/gofumpt/internal/version
-# mvdan.cc/unparam v0.0.0-20270101204919-38d7bdb70092
+# mvdan.cc/unparam v0.0.0-20270102094745-f0339e03feee
 ## explicit; go 1.26.0
 mvdan.cc/unparam/check
